@@ -1,0 +1,382 @@
+(() => {
+  'use strict';
+
+  const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+  const roles = { admin: 'Администратор', rights_manager: 'Менеджер', rightsholder: 'Правообладатель', viewer: 'Зритель', observer: 'Наблюдатель' };
+  const visibility = { private: 'Личная', unlisted: 'По ссылке', public: 'Публичная' };
+  const mediaTypes = { short: 'ROLCE', clip: 'Видео', episode: 'Серия' };
+  const person = account => account ? [account.name || account.id, roles[account.role] || account.role].filter(Boolean).join(' · ') : 'Владелец не указан';
+  const itemKey = item => item.kind + ':' + item.id;
+  const itemName = item => [item.title || item.name || item.id, item.artist, mediaTypes[item.kind]].filter(Boolean).join(' · ');
+  const read = (api, name, query) => api(name, { method: 'GET', query });
+  const button = (label, action, id = '', primary = false) => '<button type="button" class="button button--' + (primary ? 'primary' : 'secondary') +
+    '" data-do="' + action + '" data-id="' + escape(id) + '">' + escape(label) + '</button>';
+  const submit = label => '<button class="button button--primary" type="submit">' + escape(label) + '</button>';
+  const panel = (title, body) => '<section class="portal-form"><div class="portal-form__section-head"><h2>' + escape(title) + '</h2></div>' + body + '</section>';
+  const artworkSlots = [
+    { key: 'cover', title: 'Обложка подборки', object: 'обложку', size: '1600 × 600' },
+    { key: 'avatar', title: 'Иконка подборки', object: 'иконку', size: '512 × 512' }
+  ];
+
+  function artworkFields() {
+    return '<fieldset class="library-image-fields"><legend>Оформление подборки</legend><div class="portal-form-grid">' +
+      artworkSlots.map(({key, title, object, size}) =>
+        '<div class="library-image-field" data-artwork-slot="' + key + '"><label class="portal-field"><span>' + title + '</span>' +
+        '<span class="library-image-preview library-image-preview--' + key + '"></span>' +
+        '<input type="file" data-artwork="' + key + '" aria-label="Выбрать ' + object + '" accept="image/jpeg,image/png,image/webp">' +
+        '<small>JPG, PNG или WebP до 8 МБ. Рекомендуемый размер — ' + size + '.</small></label>' +
+        '<div class="library-image-controls"><button type="button" class="library-icon-button" data-artwork-clear hidden>Отменить выбор</button>' +
+        '<button type="button" class="library-icon-button" data-artwork-remove hidden>Удалить ' + object + '</button>' +
+        '<small data-artwork-status role="status"></small></div></div>'
+      ).join('') + '</div></fieldset>';
+  }
+
+  function fields(channel = {}) {
+    return '<div class="portal-form-grid"><label class="portal-field"><span>Название</span><input name="name" required maxlength="120" value="' +
+      escape(channel.name) + '"></label><label class="portal-field"><span>Адрес после /channel/</span><input name="handle" required minlength="3" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*" aria-describedby="collection-handle-help" value="' +
+      escape(channel.handle) + '"><small id="collection-handle-help">От 3 до 40 символов. Латинские строчные буквы, цифры и дефис между словами.</small></label>' +
+      '<label class="portal-field portal-field--wide"><span>Описание</span><textarea name="description" maxlength="3000" rows="3">' + escape(channel.description) + '</textarea></label>' +
+      '<label class="portal-field"><span>Видимость</span><select name="visibility">' +
+      Object.entries(visibility).map(([value,label]) => '<option value="' + value + '"' + (value === (channel.visibility || 'private') ? ' selected' : '') + '>' + label + '</option>').join('') + '</select></label></div>';
+  }
+
+  function mount(host, api) {
+    if (host.dataset.ready) return;
+    host.dataset.ready = 'true';
+    host.innerHTML = '<p data-notice role="status" tabindex="-1"></p><div data-body class="portal-workspace__main"></div>';
+    const body = host.querySelector('[data-body]');
+    const notice = host.querySelector('[data-notice]');
+    let channels = [];
+    let canCreate = false;
+    let selected = null;
+    let mode = 'list';
+    let pending = false;
+    let accounts = [];
+    let candidateItems = [];
+    let selectedItems = [];
+    let itemVersion = 0;
+    let artwork = [];
+
+    function say(text, error = false) {
+      notice.textContent = text || '';
+      notice.hidden = !text;
+      notice.setAttribute('role', error ? 'alert' : 'status');
+    }
+
+    function list() {
+      mode = 'list';
+      selected = null;
+      artwork = [];
+      const rows = channels.map(channel => '<tr><td data-label="Название"><strong>' + escape(channel.name) + '</strong></td>' +
+        '<td data-label="Владелец">' + escape(person(channel.owner)) + '</td><td data-label="Видимость">' + escape(visibility[channel.visibility]) +
+        '</td><td data-label="Управление">' + button('Открыть', 'open', channel.id) + '</td></tr>').join('');
+      body.innerHTML = panel('Доступные подборки',
+        (canCreate ? '<div class="portal-form__actions">' + button('Создать подборку', 'create', '', true) + '</div>' : '') +
+        (rows ? '<div class="portal-table-wrap"><table class="portal-table"><thead><tr><th>Название</th><th>Владелец</th><th>Видимость</th><th>Управление</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+          : '<p>Доступных подборок пока нет.</p>'));
+    }
+
+    async function reload(id) {
+      const result = await read(api, 'collection_management');
+      if (!host.isConnected) return;
+      channels = result.channels;
+      canCreate = result.canCreate === true;
+      const channel = channels.find(row => row.id === id);
+      if (channel) detail(channel);
+      else list();
+    }
+
+    function detail(channel) {
+      mode = 'detail';
+      selected = channel;
+      artwork = [];
+      accounts = [];
+      const managerRows = (channel.managers || []).map(account => '<li>' + escape(person(account)) + ' ' +
+        (channel.canManageAccess ? button('Отозвать доступ', 'revoke', account.id) : '') + '</li>').join('');
+      body.innerHTML = '<div class="portal-form__actions">' + button('Все подборки', 'list') + '</div>' +
+        panel(channel.name, '<p>' + escape(visibility[channel.visibility]) + ' · /channel/' + escape(channel.handle) + '</p>' +
+          (channel.description ? '<p>' + escape(channel.description) + '</p>' : '') +
+          (channel.canEdit ? '<div class="portal-form__actions">' + button('Редактировать подборку', 'edit') + button('Выбрать материалы', 'items') + '</div>' : '')) +
+        panel('Доступ', '<p><strong>Владелец</strong> · ' + escape(person(channel.owner)) + '</p><h3>Управляющие</h3>' +
+          (managerRows ? '<ul>' + managerRows + '</ul>' : '<p>Управляющие пока не назначены.</p>') +
+          (channel.canManageAccess ? '<form data-form="search"><label class="portal-field"><span>Найти получателя</span><input type="search" name="query" minlength="2" maxlength="100" required placeholder="Имя или ID аккаунта"></label>' +
+            '<div class="portal-form__actions">' + submit('Найти') + '</div></form><div data-accounts></div>' : ''));
+    }
+
+    function editor(create) {
+      mode = create ? 'create' : 'edit';
+      body.innerHTML = panel(create ? 'Новая подборка' : 'Редактирование подборки', '<form data-form="metadata">' +
+        fields(create ? {} : selected) + artworkFields() + '<div class="portal-form__actions">' + submit(create ? 'Создать' : 'Сохранить') + button('Отмена', 'cancel') + '</div></form>');
+      artwork = artworkSlots.map(slot => ({ ...slot, field: body.querySelector('[data-artwork-slot="' + slot.key + '"]') }));
+      for (const image of artwork) {
+        const input = image.field.querySelector('input');
+        input.addEventListener('change', () => chooseArtwork(image, input.files[0]));
+        image.field.querySelector('[data-artwork-clear]').addEventListener('click', () => resetArtwork(image));
+        image.field.querySelector('[data-artwork-remove]').addEventListener('click', () => resetArtwork(image, null));
+        showArtwork(image);
+      }
+      body.querySelector('input').focus();
+    }
+
+    function showArtwork(image) {
+      const { field, key, draft, preparing, error } = image;
+      const stored = selected?.[key + 'Url'] || '';
+      const src = draft === undefined ? (/^https:\/\//i.test(stored) || /^\/(?!\/)/.test(stored) ? stored : '') : draft;
+      const preview = field.querySelector('.library-image-preview');
+      if (src) {
+        let img = preview.querySelector('img');
+        if (!img) {
+          img = document.createElement('img');
+          img.alt = image.title;
+          preview.replaceChildren(img);
+        }
+        if (img.getAttribute('src') !== src) img.src = src;
+      } else preview.textContent = 'Не загружена';
+      field.querySelector('[data-artwork-remove]').hidden = !stored || draft === null;
+      field.querySelector('[data-artwork-clear]').hidden = draft === undefined && !error && !preparing;
+      field.querySelector('[data-artwork-status]').textContent = preparing ? 'Подготавливаем изображение…' : error ||
+        (draft === null ? 'Удалится после сохранения.' : draft ? 'Готово к сохранению.' : '');
+      field.querySelector('input').setCustomValidity(error || '');
+      field.closest('form').querySelector('[type="submit"]').disabled = artwork.some(item => item.preparing || item.error);
+    }
+
+    function resetArtwork(image, draft) {
+      image.preparing = null;
+      image.error = '';
+      image.draft = draft;
+      image.field.querySelector('input').value = '';
+      showArtwork(image);
+    }
+
+    async function chooseArtwork(image, file) {
+      if (!file) return;
+      const operation = {};
+      image.preparing = operation;
+      image.error = '';
+      showArtwork(image);
+      try {
+        if (!window.RolceImages?.prepare) throw new Error('Обновите страницу, чтобы загрузить изображение.');
+        const {dataUrl} = await window.RolceImages.prepare(file, image.key);
+        if (image.preparing !== operation || !image.field.isConnected) return;
+        if (!/^data:image\/jpeg;base64,/.test(dataUrl) || dataUrl.length > 887500) throw new Error('Не удалось подготовить изображение.');
+        image.draft = dataUrl;
+      } catch (error) {
+        if (image.preparing !== operation || !image.field.isConnected) return;
+        image.error = error.message || 'Не удалось открыть изображение.';
+        image.field.querySelector('input').value = '';
+      } finally {
+        if (image.preparing === operation && image.field.isConnected) {
+          image.preparing = null;
+          showArtwork(image);
+        }
+      }
+    }
+
+    async function saveCollection(form, data) {
+      const creating = mode === 'create';
+      const changes = artwork.filter(image => image.draft !== undefined);
+      const metadataChanged = creating || Object.entries(data).some(([key, value]) => value.trim() !== selected[key]);
+      const saved = [];
+      if (metadataChanged || !changes.length) {
+        const result = creating ? await api('collection_create', { body: data }) :
+          await api('community_channel_save', { body: { ...data, id: selected.id, version: selected.version } });
+        if (!form.isConnected) return;
+        if (creating) {
+          selected = result.channel;
+          channels.push(selected);
+          mode = 'edit';
+          body.querySelector('h2').textContent = 'Редактирование подборки';
+          form.querySelector('[type="submit"]').textContent = 'Сохранить';
+        } else Object.assign(selected, result.channel);
+        saved.push(creating ? 'Подборка создана.' : 'Изменения подборки сохранены.');
+      }
+      for (const image of changes) {
+        const { key: slot, draft } = image;
+        const payload = { target: 'channel', id: selected.id, slot, version: selected.version };
+        if (draft !== null) payload.dataUrl = draft;
+        try {
+          const result = await api(draft === null ? 'image_remove' : 'image_save', { body: payload, timeoutMs: 45000 });
+          if (!form.isConnected) return;
+          if (result.id !== payload.id || result.target !== 'channel' || result.slot !== slot ||
+              !Number.isSafeInteger(result.version) || result.version < payload.version ||
+              typeof result.coverUrl !== 'string' || typeof result.avatarUrl !== 'string') {
+            throw new Error('Не удалось подтвердить результат. Обновите данные подборки.');
+          }
+          Object.assign(selected, { version: result.version, coverUrl: result.coverUrl, avatarUrl: result.avatarUrl });
+          resetArtwork(image);
+          saved.push(image.title + (draft === null ? ' удалена.' : ' сохранена.'));
+        } catch (cause) {
+          const error = new Error([...saved, 'Не удалось ' + (draft === null ? 'удалить ' : 'сохранить ') + image.object + '.', cause.message].filter(Boolean).join(' '));
+          error.code = cause.code;
+          error.status = cause.status;
+          throw error;
+        }
+      }
+      return creating ? 'Подборка создана.' : 'Изменения сохранены.';
+    }
+
+    function showAccounts() {
+      const container = body.querySelector('[data-accounts]');
+      if (!container) return;
+      const managers = new Set(selected.managers.map(account => account.id));
+      const options = accounts.filter(account => account.id !== selected.owner?.id).map(account => '<li><strong>' + escape(person(account)) +
+        '</strong> <small>' + escape(account.id) + '</small><div class="portal-form__actions">' +
+        (managers.has(account.id) ? '<span>Уже управляет</span>' : button('Назначить управляющим', 'grant', account.id)) +
+        button('Передать владение', 'transfer', account.id) + '</div></li>').join('');
+      container.innerHTML = options ? '<ul>' + options + '</ul>' : '<p>Подходящие получатели не найдены.</p>';
+    }
+
+    function confirmAccess(operation, account) {
+      mode = 'confirm';
+      const title = { grant: 'Назначить управляющего', revoke: 'Отозвать доступ', transfer: 'Передать владение' }[operation];
+      const summary = {
+        grant: 'Пользователь сможет редактировать подборку и её материалы.',
+        revoke: 'Назначенные этому пользователю права управляющего будут отозваны.',
+        transfer: 'Пользователь станет новым владельцем подборки.'
+      }[operation];
+      body.innerHTML = panel(title, '<p><strong>' + escape(selected.name) + '</strong></p><p>Аккаунт · ' + escape(person(account)) +
+        ' <small>(' + escape(account.id) + ')</small></p><p>' + summary + '</p><form data-form="access" data-operation="' + operation +
+        '" data-id="' + escape(account.id) + '"><div class="portal-form__actions">' + submit(title) + button('Отмена', 'cancel') + '</div></form>');
+      body.querySelector('[data-do="cancel"]').focus();
+    }
+
+    function renderItems() {
+      const chosen = new Set(selectedItems.map(itemKey));
+      const query = body.querySelector('[name="item-search"]').value.trim().toLocaleLowerCase('ru');
+      const possible = candidateItems.filter(item => !chosen.has(itemKey(item)) && itemName(item).toLocaleLowerCase('ru').includes(query));
+      const active = selectedItems.map((item,index) => '<li>' + escape(itemName(item)) + ' ' +
+        button('Убрать', 'remove-item', itemKey(item)) +
+        (index > 0 ? ' ' + button('Выше', 'move-up', itemKey(item)) : '') +
+        (index + 1 < selectedItems.length ? ' ' + button('Ниже', 'move-down', itemKey(item)) : '') + '</li>').join('');
+      body.querySelector('[data-selection]').innerHTML = active ? '<ol>' + active + '</ol>' : '<p>Материалы пока не добавлены.</p>';
+      const results = possible.slice(0,50).map(item => '<li>' + escape(itemName(item)) + ' ' + button('Добавить', 'add-item', itemKey(item)) + '</li>').join('');
+      body.querySelector('[data-results]').innerHTML = results ? '<ul>' + results + '</ul>' +
+        (possible.length > 50 ? '<p>Показаны первые 50 материалов. Уточните поиск.</p>' : '') : '<p>Подходящих материалов нет.</p>';
+    }
+
+    async function openItems() {
+      const [current, candidates] = await Promise.all([
+        read(api, 'community_channel', { id: selected.id }), read(api, 'community_channel_candidates', { id: selected.id })
+      ]);
+      if (!host.isConnected) return;
+      mode = 'items';
+      itemVersion = current.channel.version;
+      selectedItems = current.items.slice();
+      candidateItems = candidates.items;
+      body.innerHTML = panel('Материалы · ' + selected.name, '<div data-selection></div><form data-form="items"><div class="portal-form__actions">' +
+        submit('Сохранить состав') + button('Отмена', 'cancel') + '</div></form><label class="portal-field"><span>Найти материал для добавления</span>' +
+        '<input type="search" name="item-search" placeholder="Название или исполнитель"></label><div data-results></div>');
+      renderItems();
+    }
+
+    async function run(work) {
+      if (pending) return;
+      pending = true;
+      const focused = document.activeElement;
+      body.inert = true;
+      body.setAttribute('aria-busy','true');
+      say('Загрузка…');
+      try {
+        const message = await work();
+        if (host.isConnected) say(message || '');
+      } catch (error) {
+        if (!host.isConnected) return;
+        if (error.code === 'community_version_conflict' || error.code === 'collection_version_conflict' || (error.status === 409 && /version|conflict/i.test(error.code || ''))) {
+          try { await reload(selected?.id); } catch { selected = null; mode = 'list'; body.innerHTML = button('Обновить список', 'reload'); }
+          say((error.code === 'image_version_conflict' ? error.message + ' ' : '') + 'Подборку уже изменили. Проверьте актуальные данные и повторите действие.', true);
+        } else if (selected && [403,404].includes(error.status)) {
+          try { await reload(); } catch { selected = null; mode = 'list'; body.innerHTML = button('Обновить список', 'reload'); }
+          say(error.message || 'У вас больше нет доступа к этой подборке.', true);
+        } else {
+          if (!body.firstElementChild) body.innerHTML = button('Повторить загрузку', 'reload');
+          say(error.message || 'Не удалось загрузить данные. Попробуйте ещё раз.', true);
+        }
+      } finally {
+        pending = false;
+        body.inert = false;
+        body.removeAttribute('aria-busy');
+        if (host.isConnected && focused && body.contains(focused) && document.activeElement === document.body) focused.focus({preventScroll:true});
+      }
+    }
+
+    host.addEventListener('click', event => {
+      const control = event.target.closest('[data-do]');
+      if (!control || !body.contains(control) || pending) return;
+      const action = control.dataset.do;
+      const id = control.dataset.id;
+      say('');
+      if (action === 'reload') { void run(() => reload()); return; }
+      if (action === 'list') { list(); return; }
+      if (action === 'create' && canCreate) { editor(true); return; }
+      if (action === 'open') { const row = channels.find(item => item.id === id); if (row) detail(row); return; }
+      if (action === 'cancel') { if (selected) detail(selected); else list(); return; }
+      if (!selected) return;
+      if (action === 'edit' && selected.canEdit) { editor(false); return; }
+      if (action === 'items' && selected.canEdit) { void run(openItems); return; }
+      if (['grant','revoke','transfer'].includes(action) && selected.canManageAccess) {
+        const source = action === 'revoke' ? selected.managers : accounts;
+        const account = source.find(row => row.id === id);
+        if (account) confirmAccess(action, account);
+        return;
+      }
+      if (mode !== 'items') return;
+      const index = selectedItems.findIndex(item => itemKey(item) === id);
+      if (action === 'add-item' && index < 0) {
+        const item = candidateItems.find(row => itemKey(row) === id);
+        if (item) selectedItems.push(item);
+      } else if (action === 'remove-item' && index >= 0) selectedItems.splice(index, 1);
+      else if (action === 'move-up' && index > 0) selectedItems.splice(index - 1, 0, selectedItems.splice(index, 1)[0]);
+      else if (action === 'move-down' && index >= 0 && index + 1 < selectedItems.length) selectedItems.splice(index + 1, 0, selectedItems.splice(index, 1)[0]);
+      renderItems();
+    });
+    host.addEventListener('input', event => {
+      if (event.target.name === 'item-search') renderItems();
+      if (event.target.name === 'query') {
+        accounts = [];
+        body.querySelector('[data-accounts]').replaceChildren();
+      }
+    });
+    host.addEventListener('submit', event => {
+      const form = event.target.closest('form[data-form]');
+      if (!form || !body.contains(form)) return;
+      event.preventDefault();
+      if (pending) return;
+      const type = form.dataset.form;
+      if (type === 'metadata' && artwork.some(image => image.preparing || image.error)) return;
+      const data = Object.fromEntries(new FormData(form));
+      void run(async () => {
+        if (type === 'search') {
+          const result = await read(api, 'collection_recipients', { channelId: selected.id, q: data.query.trim() });
+          accounts = result.accounts;
+          if (host.isConnected) showAccounts();
+          return;
+        }
+        let id = selected?.id;
+        let message;
+        if (type === 'metadata' && (mode === 'create' || mode === 'edit')) {
+          message = await saveCollection(form, data);
+          id = selected?.id;
+        } else if (type === 'access') {
+          await api('collection_access', { body: { channelId: id, version: selected.version, accountId: form.dataset.id, operation: form.dataset.operation } });
+          message = {grant:'Управляющий назначен.', revoke:'Права управляющего отозваны.', transfer:'Владение передано.'}[form.dataset.operation];
+        } else if (type === 'items') {
+          await api('community_channel_items', { body: { id, version: itemVersion, items: selectedItems.map(({kind,id}) => ({kind,id})) } });
+          message = 'Состав подборки сохранён.';
+        } else return;
+        // A completed write must stay completed even if refreshing its new state fails.
+        if (!host.isConnected) return;
+        selected = null;
+        mode = 'list';
+        body.replaceChildren();
+        try { await reload(id); }
+        catch { body.innerHTML = button('Обновить список', 'reload'); return message + ' Обновите список для просмотра.'; }
+        return message;
+      });
+    });
+    void run(() => reload());
+  }
+
+  window.BridgeCollectionManagement = Object.freeze({mount});
+})();

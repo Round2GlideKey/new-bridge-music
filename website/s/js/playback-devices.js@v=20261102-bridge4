@@ -1,0 +1,653 @@
+/* Optional playback destinations. The normal player remains usable without this file or the Cast SDK. */
+(() => {
+  'use strict';
+  const records = new WeakMap();
+  let owner = null;
+  let castContext = null;
+  let sdkPromise = null;
+  let sdkState = 'idle';
+  let dialogView = null;
+  let requestSerial = 0;
+  let pendingRequest = null;
+  let dialogSerial = 0;
+
+  const key = item => item ? `${item.kind}:${item.id}` : '';
+  const finite = (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
+  const clamp = value => Math.max(0, Math.min(1, finite(value)));
+  const call = (record, name, detail) => {
+    try { record.options[name]?.(detail); } catch (error) { console.warn('ROLCE playback destination callback', error); }
+  };
+  const currentMedia = record => {
+    try { return record.options.getMedia?.() || null; } catch { return null; }
+  };
+  function destinationErrorCode(error) {
+    // Cast may reject with a code string or an Error whose generic name masks its code.
+    // Read known identifiers only; exception messages can contain private media URLs.
+    const aliases = {
+      aborterror: 'cancel', cancel: 'cancel', cancelled: 'cancel', canceled: 'cancel',
+      notallowederror: 'not_allowed', securityerror: 'not_allowed', permission_denied: 'not_allowed',
+      timeout: 'timeout', timeouterror: 'timeout',
+      receiver_unavailable: 'receiver_unavailable', notfounderror: 'not_found',
+      api_not_initialized: 'api_not_initialized', invalid_parameter: 'invalid_parameter',
+      extension_missing: 'extension_missing', extension_not_compatible: 'extension_not_compatible',
+      session_error: 'session_error', channel_error: 'channel_error', load_media_failed: 'load_media_failed'
+    };
+    const codes = [error?.name, error?.code, typeof error === 'string' ? error : '']
+      .filter(value => typeof value === 'string')
+      .map(value => aliases[value.trim().toLowerCase().replace(/^(?:(?:chrome\.)?cast\.)?errorcode\./, '')])
+      .filter(Boolean);
+    return codes.includes('not_allowed') ? 'not_allowed' : codes[0] || 'unknown';
+  }
+
+  const cancelled = error => destinationErrorCode(error) === 'cancel';
+
+  function destinationFailureMessage(error, destination = 'cast') {
+    if (cancelled(error)) return '';
+    const code = destinationErrorCode(error);
+    if (destination === 'audio') {
+      if (code === 'not_allowed') return 'Разрешение на выбор аудиоустройства не получено. Проверьте разрешения сайта или выберите выход в настройках звука системы.';
+      if (code === 'not_found') return 'Выбранное аудиоустройство недоступно. Подключите его и повторите выбор.';
+      if (code === 'timeout') return 'Время ожидания аудиоустройства истекло. Проверьте его подключение и попробуйте ещё раз.';
+      return 'Не удалось переключить звук. Причина не уточнена. Проверьте подключение устройства и разрешения браузера.';
+    }
+    const label = destination === 'cast' ? 'трансляцию Google Cast' : 'трансляцию через браузер';
+    if (code === 'not_allowed') return `Разрешение на ${label} не получено. Проверьте разрешения сайта и системы для подключения к устройствам.`;
+    if (code === 'timeout') return 'Время ожидания подключения истекло. Проверьте, включено ли устройство, и повторите попытку.';
+    if (code === 'receiver_unavailable' && destination === 'cast') return 'Браузер не нашёл совместимое устройство Google Cast. Проверьте поддержку Google Cast на приёмнике, его доступность и разрешения браузера.';
+    if (code === 'not_found' || code === 'receiver_unavailable') return 'Браузер не нашёл доступное совместимое устройство для трансляции. Проверьте поддержку трансляции на приёмнике и разрешения браузера.';
+    if (['api_not_initialized', 'extension_missing', 'extension_not_compatible'].includes(code)) return 'Google Cast недоступен в этом браузере. Обновите страницу и браузер, затем попробуйте ещё раз.';
+    if (code === 'invalid_parameter') return 'Не удалось открыть выбор устройства. Закройте другие окна выбора устройств и попробуйте ещё раз.';
+    if (code === 'session_error') return 'Не удалось установить соединение Google Cast. Проверьте совместимость устройства, разрешения браузера и доступность сети.';
+    if (code === 'channel_error') return 'Связь с устройством Google Cast недоступна. Проверьте, включено ли оно и доступно ли в сети.';
+    return `Не удалось начать ${label}. Причина не уточнена. Проверьте совместимость устройства, разрешения браузера и доступность сети.`;
+  }
+  const nativeConnected = record => Boolean(record.video.webkitCurrentPlaybackTargetIsWireless
+    || record.video.remote?.state === 'connected');
+  const casting = record => Boolean(owner?.record === record);
+
+  function destinationSource(media, source) {
+    const valid = value => {
+      try {
+        const parsed = new URL(String(value || ''));
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+        const type = /\.mp4$/i.test(parsed.pathname) ? 'video/mp4'
+          : /\.m3u8$/i.test(parsed.pathname) ? 'application/x-mpegURL' : '';
+        return type ? { url: parsed.href, type } : null;
+      } catch { return null; }
+    };
+    const fallback = media?.kind !== 'channel' ? valid(media?.fallback) : null;
+    return fallback?.type === 'video/mp4' ? fallback : valid(source);
+  }
+
+  function message(record, text) {
+    record.message = text;
+    updateDialog();
+  }
+
+  function changed(record) {
+    updateDialog();
+    call(record, 'onChange');
+  }
+
+  function mediaStatus(session) {
+    try { return session?.getMediaSession?.() || null; } catch { return null; }
+  }
+
+  function ownedStatus(target) {
+    const status = mediaStatus(target.session);
+    return status && status.media?.contentId === target.loadedUrl ? status : null;
+  }
+
+  function detachOwner(target) {
+    if (!target) return;
+    try { target.controller.removeEventListener(globalThis.cast.framework.RemotePlayerEventType.ANY_CHANGE, target.listener); } catch {}
+    if (target.statusListener && target.statusMedia) {
+      try { target.statusMedia.removeUpdateListener(target.statusListener); } catch {}
+    }
+    target.statusMedia = null;
+    target.loadToken += 1;
+    target.pending = true;
+  }
+
+  function endOwnedSession(target) {
+    if (!target) return;
+    try { target.session.endSession(true); } catch {}
+  }
+
+  function disconnected(target, { stop = false, resume = false, text = '' } = {}) {
+    if (owner !== target) return;
+    const detail = { position: target.snapshot.currentTime, duration: target.snapshot.duration,
+      media: target.loadedMedia || currentMedia(target.record) };
+    owner = null;
+    detachOwner(target);
+    target.record.version += 1;
+    if (stop) endOwnedSession(target);
+    if (text) target.record.message = text;
+    call(target.record, 'onDisconnect', detail);
+    changed(target.record);
+    if (resume) call(target.record, 'onResume', detail);
+  }
+
+  function updateRemote(target) {
+    if (owner !== target) return;
+    if (target.player.isConnected) target.wasConnected = true;
+    else if (target.wasConnected && target.player.isConnected === false) { disconnected(target); return; }
+    const status = ownedStatus(target);
+    const actual = mediaStatus(target.session);
+    if (!target.pending && target.hasOwnedMedia && actual?.media?.contentId
+      && actual.media.contentId !== target.loadedUrl) {
+      disconnected(target, { text: 'На внешнем устройстве началось другое воспроизведение.' });
+      return;
+    }
+    const snapshot = target.snapshot;
+    if (!target.pending && target.loadedUrl && status) {
+      target.hasOwnedMedia = true;
+      snapshot.currentTime = Math.max(0, finite(target.player.currentTime, finite(status.currentTime, snapshot.currentTime)));
+      snapshot.duration = target.live ? Infinity : Math.max(0, finite(target.player.duration, finite(status.media?.duration)));
+      snapshot.paused = Boolean(target.player.isPaused);
+      snapshot.volume = clamp(target.player.volumeLevel ?? snapshot.volume);
+      snapshot.muted = Boolean(target.player.isMuted);
+      const finished = status.playerState === 'IDLE' && status.idleReason === 'FINISHED';
+      snapshot.ended = finished;
+      if (finished) snapshot.paused = true;
+      const notifyEnded = finished && !target.endedSent;
+      const endedToken = target.loadToken;
+      if (notifyEnded) target.endedSent = true;
+      changed(target.record);
+      if (notifyEnded && owner === target && target.loadToken === endedToken
+        && key(currentMedia(target.record)) === key(target.loadedMedia)) {
+        call(target.record, 'onEnded');
+      } else if (status.playerState === 'IDLE' && status.idleReason === 'ERROR') {
+        disconnected(target, { stop: true, text: 'Устройство не смогло воспроизвести видео. Попробуйте другой ролик или воспроизведение здесь.' });
+      }
+    } else changed(target.record);
+  }
+
+  function createFacade(record) {
+    const target = () => owner?.record === record ? owner : null;
+    const read = property => target()?.snapshot[property] ?? record.video[property];
+    const facade = {
+      play() {
+        const active = target();
+        if (!active) return record.video.play();
+        if (active.pending) { active.desiredAutoplay = true; return Promise.resolve(); }
+        try {
+          if ((active.snapshot.ended || active.endedSent) && active.loadedMedia) {
+            const position = active.snapshot.ended ? 0 : active.snapshot.currentTime;
+            return load(record.video, active.loadedMedia, active.loadedUrl, { position, autoplay: true }).then(() => {});
+          }
+          if (active.player.isPaused) active.controller.playOrPause();
+          active.snapshot.paused = false;
+          changed(record);
+          return Promise.resolve();
+        } catch (error) { return Promise.reject(error); }
+      },
+      pause() {
+        const active = target();
+        if (!active) { record.video.pause(); return; }
+        active.desiredAutoplay = false;
+        try { if (!active.pending && !active.player.isPaused) active.controller.playOrPause(); } catch {}
+        active.snapshot.paused = true;
+        changed(record);
+      }
+    };
+    for (const property of ['paused', 'duration', 'ended']) {
+      Object.defineProperty(facade, property, { enumerable: true, get: () => read(property) });
+    }
+    Object.defineProperty(facade, 'currentTime', {
+      enumerable: true, get: () => read('currentTime'),
+      set(value) {
+        const active = target();
+        if (!active) { record.video.currentTime = value; return; }
+        if (active.live || active.pending || !Number.isFinite(Number(value))) return;
+        const position = Math.max(0, Math.min(Number(value), active.snapshot.duration || Number(value)));
+        active.player.currentTime = position;
+        active.snapshot.currentTime = position;
+        active.snapshot.ended = false;
+        try { active.controller.seek(); } catch {}
+        changed(record);
+      }
+    });
+    Object.defineProperty(facade, 'volume', {
+      enumerable: true, get: () => read('volume'),
+      set(value) {
+        const active = target();
+        if (!active) { record.video.volume = clamp(value); return; }
+        active.player.volumeLevel = active.snapshot.volume = clamp(value);
+        try { active.controller.setVolumeLevel(); } catch {}
+        changed(record);
+      }
+    });
+    Object.defineProperty(facade, 'muted', {
+      enumerable: true, get: () => read('muted'),
+      set(value) {
+        const active = target();
+        if (!active) { record.video.muted = Boolean(value); return; }
+        try { if (Boolean(active.player.isMuted) !== Boolean(value)) active.controller.muteOrUnmute(); } catch {}
+        active.snapshot.muted = Boolean(value);
+        changed(record);
+      }
+    });
+    return facade;
+  }
+
+  function register(video, options = {}) {
+    if (!video) return;
+    const existing = records.get(video);
+    if (existing) { existing.options = options; return; }
+    const record = { video, options, version: 0, message: '', outputName: '', facade: null };
+    record.facade = createFacade(record);
+    records.set(video, record);
+    try {
+      video.setAttribute('x-webkit-airplay', 'allow');
+      video.disableRemotePlayback = false;
+      const nativeChange = () => { record.message = ''; changed(record); };
+      video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', nativeChange);
+      video.addEventListener('webkitplaybacktargetavailabilitychanged', () => updateDialog());
+      for (const event of ['connecting', 'connect', 'disconnect']) video.remote?.addEventListener?.(event, nativeChange);
+    } catch { /* Browser-specific destination properties are optional. */ }
+  }
+
+  function initializeSdk() {
+    if (!globalThis.cast?.framework || !globalThis.chrome?.cast?.media) return false;
+    if (castContext) return true;
+    castContext = globalThis.cast.framework.CastContext.getInstance();
+    castContext.setOptions({
+      receiverApplicationId: globalThis.chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+      autoJoinPolicy: globalThis.chrome.cast.AutoJoinPolicy.PAGE_SCOPED,
+      resumeSavedSession: false
+    });
+    castContext.addEventListener(globalThis.cast.framework.CastContextEventType.SESSION_STATE_CHANGED, event => {
+      const target = owner;
+      if (!target) return;
+      const ended = event.sessionState === globalThis.cast.framework.SessionState.SESSION_ENDED;
+      // Do not adopt or terminate sessions that another sender owns.
+      if (ended && (event.session === target.session
+        || (!event.session && castContext.getCurrentSession() !== target.session))) disconnected(target);
+    });
+    return true;
+  }
+
+  function ensureSdk() {
+    if (sdkPromise) return sdkPromise;
+    sdkState = 'loading';
+    sdkPromise = new Promise(resolve => {
+      let settled = false;
+      let timer;
+      const finish = available => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        let ready = false;
+        try { ready = Boolean(available && initializeSdk()); } catch {}
+        sdkState = ready ? 'ready' : 'unavailable';
+        updateDialog();
+        resolve(ready);
+      };
+      try { if (initializeSdk()) { finish(true); return; } } catch { finish(false); return; }
+      const previous = globalThis.__onGCastApiAvailable;
+      globalThis.__onGCastApiAvailable = available => {
+        try { previous?.(available); } catch {}
+        finish(available);
+      };
+      timer = setTimeout(() => finish(false), 16000);
+      const script = document.createElement('script');
+      script.src = 'https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';
+      script.async = true;
+      script.onerror = () => finish(false);
+      document.head.append(script);
+    });
+    return sdkPromise;
+  }
+
+  function enqueue(target, operation) {
+    const result = target.queue.catch(() => {}).then(operation);
+    target.queue = result.catch(() => {});
+    return result;
+  }
+
+  function stopMedia(target) {
+    return enqueue(target, () => {
+      if (owner !== target) return;
+      const status = mediaStatus(target.session);
+      if (!status?.stop) { try { target.controller.stop(); } catch {} return; }
+      return new Promise(resolve => {
+        const timer = setTimeout(() => {
+          if (owner === target) disconnected(target, { stop: true, text: 'Устройство не отвечает. Подключите его заново для продолжения трансляции.' });
+          resolve();
+        }, 6000);
+        const finish = () => { clearTimeout(timer); resolve(); };
+        try { status.stop(null, finish, finish); } catch { finish(); }
+      });
+    });
+  }
+
+  async function load(video, media, source, { position = 0, autoplay = true } = {}) {
+    const record = records.get(video);
+    const target = owner;
+    if (!record || target?.record !== record) return false;
+    const version = record.version;
+    const mediaKey = key(media);
+    const token = ++target.loadToken;
+    const valid = () => owner === target && record.version === version && target.loadToken === token
+      && key(currentMedia(record)) === mediaKey;
+    target.pending = true;
+    target.desiredAutoplay = Boolean(autoplay);
+    target.snapshot.paused = true;
+    target.snapshot.currentTime = media.kind === 'channel' ? 0 : Math.max(0, finite(position));
+    target.snapshot.duration = media.kind === 'channel' ? Infinity : 0;
+    target.snapshot.ended = false;
+    target.endedSent = false;
+    changed(record);
+    return enqueue(target, async () => {
+      if (!valid()) return true;
+      const selected = destinationSource(media, source);
+      if (!selected) {
+        disconnected(target, { stop: true, text: 'Для этого видео нет совместимого адреса трансляции. Воспроизведите его на этом устройстве.' });
+        return true;
+      }
+      try {
+        const castMedia = globalThis.chrome.cast.media;
+        const info = new castMedia.MediaInfo(selected.url, selected.type);
+        const live = media.kind === 'channel';
+        info.streamType = live ? castMedia.StreamType.LIVE : castMedia.StreamType.BUFFERED;
+        if (/\.fmp4\.m3u8(?:[?#]|$)/i.test(selected.url)) {
+          info.hlsSegmentFormat = castMedia.HlsSegmentFormat?.FMP4 || 'fmp4';
+          info.hlsVideoSegmentFormat = castMedia.HlsVideoSegmentFormat?.FMP4 || 'fmp4';
+        } else if (selected.type === 'application/x-mpegURL' && media.publishedUpload) {
+          info.hlsSegmentFormat = castMedia.HlsSegmentFormat?.TS || 'ts';
+          info.hlsVideoSegmentFormat = castMedia.HlsVideoSegmentFormat?.MPEG2_TS || 'mpeg2_ts';
+        }
+        const metadata = new castMedia.GenericMediaMetadata();
+        metadata.title = String(media.title || media.name || media.shortTitle || 'BRIDGE MUSIC');
+        metadata.subtitle = String(media.artist || media.showTitle || (live ? 'Прямой эфир · BRIDGE MUSIC' : 'BRIDGE MUSIC'));
+        try {
+          const poster = new URL(String(media.poster || media.logo || ''));
+          if (poster.protocol === 'https:') metadata.images = [new globalThis.chrome.cast.Image(poster.href)];
+        } catch {}
+        info.metadata = metadata;
+        const request = new castMedia.LoadRequest(info);
+        request.autoplay = target.desiredAutoplay;
+        if (!live) request.currentTime = Math.max(0, finite(position));
+        await target.session.loadMedia(request);
+        if (!valid()) return true;
+        target.pending = false;
+        target.live = live;
+        target.loadedUrl = selected.url;
+        target.loadedMedia = { ...media };
+        target.snapshot.currentTime = live ? 0 : Math.max(0, finite(position));
+        target.snapshot.duration = live ? Infinity : Math.max(0, finite(target.player.duration));
+        target.snapshot.paused = !target.desiredAutoplay;
+        target.snapshot.ended = false;
+        record.message = '';
+        const status = ownedStatus(target);
+        if (target.statusListener && target.statusMedia) {
+          try { target.statusMedia.removeUpdateListener(target.statusListener); } catch {}
+        }
+        target.statusMedia = status;
+        target.statusListener = () => updateRemote(target);
+        status?.addUpdateListener?.(target.statusListener);
+        if (!target.desiredAutoplay && !target.player.isPaused) target.controller.playOrPause();
+        updateRemote(target);
+      } catch (error) {
+        if (valid()) disconnected(target, { stop: true,
+          text: 'Не удалось передать видео. Проверьте подключение устройства к интернету и попробуйте ещё раз.' });
+      }
+      return true;
+    });
+  }
+
+  function reset(video, { preserveConnection = false } = {}) {
+    const record = records.get(video);
+    if (!record) return;
+    record.version += 1;
+    if (pendingRequest?.record === record) { pendingRequest = null; requestSerial += 1; }
+    const target = owner;
+    if (target?.record !== record) { updateDialog(); return; }
+    target.loadToken += 1;
+    if (preserveConnection) {
+      const wasPending = target.pending;
+      target.pending = true;
+      target.snapshot.paused = true;
+      target.snapshot.ended = false;
+      if (!wasPending || target.loadedUrl) stopMedia(target);
+    } else {
+      owner = null;
+      detachOwner(target);
+      endOwnedSession(target);
+      changed(record);
+    }
+    // Root teardown owns UI updates; callbacks here would re-enter teardown.
+    updateDialog();
+  }
+
+  function startCast(record) {
+    if (sdkState !== 'ready' || !castContext || pendingRequest || owner) return;
+    const media = currentMedia(record);
+    if (!media || nativeConnected(record)) return;
+    const version = record.version;
+    const mediaKey = key(media);
+    const position = Math.max(0, finite(record.video.currentTime));
+    const initialSession = castContext.getCurrentSession();
+    const serial = ++requestSerial;
+    const request = { record, serial };
+    let result;
+    // Keep the chooser within the button's user activation, before any await.
+    try { result = castContext.requestSession(); }
+    catch (error) { message(record, destinationFailureMessage(error)); return; }
+    pendingRequest = request;
+    message(record, 'Выберите устройство в окне браузера.');
+    Promise.resolve(result).then(async () => {
+      const session = castContext.getCurrentSession();
+      const valid = pendingRequest === request && serial === requestSerial && version === record.version
+        && key(currentMedia(record)) === mediaKey && !owner;
+      if (!valid) {
+        if (pendingRequest === request) pendingRequest = null;
+        if (session && session !== initialSession && session !== owner?.session) {
+          try { session.endSession(true); } catch {}
+        }
+        return;
+      }
+      pendingRequest = null;
+      if (!session) { message(record, 'Подключение не установлено. Выберите устройство ещё раз.'); return; }
+      let player;
+      let controller;
+      try {
+        player = new globalThis.cast.framework.RemotePlayer();
+        controller = new globalThis.cast.framework.RemotePlayerController(player);
+      } catch {
+        if (session !== initialSession) { try { session.endSession(true); } catch {} }
+        message(record, 'Google Cast не удалось запустить. Обновите страницу и попробуйте ещё раз.');
+        return;
+      }
+      const target = {
+        record, session, player, controller, loadToken: 0, queue: Promise.resolve(),
+        pending: true, live: media.kind === 'channel', endedSent: false, loadedUrl: '', loadedMedia: null,
+        desiredAutoplay: true,
+        snapshot: { paused: true, currentTime: position, duration: finite(record.video.duration), ended: false,
+          volume: finite(player.volumeLevel, finite(record.video.volume, 1)), muted: Boolean(player.isMuted) }
+      };
+      target.listener = () => updateRemote(target);
+      owner = target;
+      try { controller.addEventListener(globalThis.cast.framework.RemotePlayerEventType.ANY_CHANGE, target.listener); }
+      catch { disconnected(target, { stop: true, text: 'Google Cast не удалось запустить. Попробуйте ещё раз.' }); return; }
+      // Establish ownership first: the local live-player pause handler must not stop the receiver.
+      record.video.pause();
+      message(record, 'Подключение…');
+      changed(record);
+      try {
+        const source = await record.options.resolveSource(media);
+        if (owner !== target || record.version !== version || key(currentMedia(record)) !== mediaKey) return;
+        await load(record.video, media, source, { position, autoplay: target.desiredAutoplay });
+      } catch {
+        if (owner === target && record.version === version) disconnected(target, { stop: true, text: 'Не удалось получить видео для трансляции. Попробуйте ещё раз.' });
+      }
+    }).catch(error => {
+      if (pendingRequest !== request) return;
+      pendingRequest = null;
+      message(record, destinationFailureMessage(error));
+    });
+  }
+
+  function closeDialog() {
+    const view = dialogView;
+    if (!view) return;
+    dialogView = null;
+    try { view.dialog.close(); } catch {}
+    view.dialog.remove();
+    if (view.anchor?.isConnected) view.anchor.focus({ preventScroll: true });
+  }
+
+  function devicePlatform() {
+    const ua = String(navigator.userAgent || '');
+    const platform = String(navigator.userAgentData?.platform || navigator.platform || '');
+    if (/iphone|ipad|ipod/i.test(ua) || (/mac/i.test(platform) && navigator.maxTouchPoints > 1)) return 'ios';
+    if (/android/i.test(ua + ' ' + platform)) return 'android';
+    if (/mac/i.test(ua + ' ' + platform)) return 'mac';
+    if (/windows|win32|win64/i.test(ua + ' ' + platform)) return 'windows';
+    return '';
+  }
+
+  function updateDialog() {
+    const view = dialogView;
+    if (!view) return;
+    const { record, dialog } = view;
+    const get = action => dialog.querySelector(`[data-device-action="${action}"]`);
+    const isOwner = casting(record);
+    const anotherOwner = owner && !isOwner;
+    const native = nativeConnected(record);
+    const airplay = typeof record.video.webkitShowPlaybackTargetPicker === 'function';
+    const platform = devicePlatform();
+    const appleBrowserHelp = dialog.querySelector('[data-airplay-help]');
+    appleBrowserHelp.hidden = airplay || !['mac', 'ios'].includes(platform);
+    dialog.querySelector('[data-airplay-guidance]').textContent = platform === 'mac'
+      ? 'В этом браузере AirPlay из плеера недоступен. Откройте этот сайт в Safari на Mac и запустите видео.'
+      : 'В этом браузере выбор AirPlay из плеера недоступен. Откройте этот сайт в Safari или используйте Пункт управления устройства.';
+    dialog.querySelector('[data-cast-mac-help]').hidden = platform !== 'mac' || sdkState !== 'ready';
+    for (const name of ['mac', 'ios', 'android', 'windows']) {
+      dialog.querySelector(`[data-platform-help="${name}"]`).hidden = Boolean(platform) && platform !== name;
+    }
+    const remote = !airplay && typeof record.video.remote?.prompt === 'function';
+    get('airplay').hidden = !airplay;
+    get('airplay').disabled = Boolean(owner || pendingRequest);
+    get('remote').hidden = !remote;
+    get('remote').disabled = Boolean(owner || pendingRequest);
+    get('cast').disabled = sdkState !== 'ready' || Boolean(owner || pendingRequest || native);
+    dialog.querySelector('[data-cast-detail]').textContent = sdkState === 'loading' ? 'Подготовка Google Cast…'
+      : sdkState === 'ready' ? 'Видео и звук · устройства с поддержкой Google Cast, Chromecast или Google TV'
+      : 'Доступность зависит от браузера. Попробуйте Google Chrome.';
+    const chooseOutput = typeof navigator.mediaDevices?.selectAudioOutput === 'function' && typeof record.video.setSinkId === 'function';
+    get('audio').hidden = !chooseOutput;
+    get('audio').disabled = Boolean(owner || native || pendingRequest);
+    get('default-audio').hidden = typeof record.video.setSinkId !== 'function' || !record.video.sinkId;
+    get('default-audio').disabled = Boolean(owner || native || pendingRequest);
+    dialog.querySelector('[data-audio-detail]').textContent = record.outputName || 'Только звук · видео остаётся на экране';
+    get('stop').hidden = !isOwner;
+    get('local').hidden = !isOwner;
+    const status = dialog.querySelector('[data-device-status]');
+    let deviceName = '';
+    try { deviceName = isOwner ? owner.session.getCastDevice()?.friendlyName || 'Google Cast' : ''; } catch {}
+    status.textContent = record.message || (isOwner
+      ? (owner.pending ? 'Подключение…' : `Трансляция на ${deviceName}`)
+      : anotherOwner ? 'Трансляция другого видео уже включена. Остановите её в его плеере.'
+      : native ? 'Воспроизведение на внешнем устройстве. Сменить устройство можно через AirPlay или меню браузера.'
+      : 'Выберите, куда передать видео или звук.');
+  }
+
+  function open(video, anchor) {
+    const record = records.get(video);
+    if (!record) return;
+    closeDialog();
+    const dialog = document.createElement('dialog');
+    const titleId = `playback-device-title-${++dialogSerial}`;
+    dialog.className = 'playback-device-dialog';
+    dialog.setAttribute('aria-labelledby', titleId);
+    dialog.innerHTML = `<div class="playback-device-dialog__header"><h2 id="${titleId}">Трансляция и звук</h2><button type="button" class="playback-device-dialog__close" data-device-action="close" aria-label="Закрыть">×</button></div>
+      <p class="playback-device-dialog__status" data-device-status role="status" aria-live="polite"></p>
+      <div class="playback-device-dialog__notice" data-airplay-help hidden><strong>AirPlay — через Safari</strong><p data-airplay-guidance></p></div>
+      <div class="playback-device-dialog__options">
+        <button type="button" data-device-action="airplay"><strong>AirPlay</strong><span>Apple TV, телевизор или аудиоустройство</span></button>
+        <button type="button" data-device-action="cast"><strong>Google Cast</strong><span data-cast-detail>Подготовка Google Cast…</span></button>
+        <button type="button" data-device-action="remote"><strong>Выбор устройства в браузере</strong><span>Доступные способы подключения определяет браузер</span></button>
+        <button type="button" data-device-action="audio"><strong>Устройство для звука</strong><span data-audio-detail>Только звук · видео остаётся на экране</span></button>
+        <button type="button" data-device-action="default-audio"><strong>Звук по умолчанию</strong><span>Использовать выход, выбранный в системе</span></button>
+      </div>
+      <div class="playback-device-dialog__connected"><button type="button" data-device-action="local">На этом устройстве</button><button type="button" data-device-action="stop">Остановить трансляцию</button></div>
+      <p class="playback-device-dialog__network-help" data-cast-mac-help hidden>Google Cast не видит устройства? В macOS 15 и новее проверьте: Системные настройки → Конфиденциальность и безопасность → Локальная сеть → разрешение для вашего браузера.</p>
+      <details class="playback-device-dialog__help"><summary>Другие способы подключения</summary><p>Для Google Cast нужны совместимый телевизор или приставка и подключение к одной локальной сети. Поддержка AirPlay у телевизора не означает поддержку Google Cast.</p><p data-platform-help="mac"><strong>Mac:</strong> для трансляции всего экрана откройте Пункт управления → Повтор экрана. Для вывода только звука — Пункт управления → Звук и выберите устройство.</p><p data-platform-help="windows"><strong>Windows:</strong> Win + K открывает беспроводной дисплей, если компьютер и экран поддерживают Miracast. Аудиовыход выбирается в настройках звука.</p><p data-platform-help="ios"><strong>iPhone и iPad:</strong> откройте Пункт управления → AirPlay в панели воспроизведения для выбора звука или «Повтор экрана» для экрана.</p><p data-platform-help="android"><strong>Android:</strong> используйте выбор аудиоустройства в системной панели воспроизведения. Трансляция экрана доступна в настройках устройства или Google Home на поддерживаемых устройствах.</p><p>Список и доступные способы зависят от браузера и оборудования.</p></details>`;
+    dialogView = { dialog, record, anchor: anchor || document.activeElement };
+    (document.fullscreenElement || document.body).append(dialog);
+    dialog.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Escape') { event.preventDefault(); closeDialog(); }
+    });
+    dialog.addEventListener('cancel', event => { event.preventDefault(); closeDialog(); });
+    dialog.addEventListener('close', () => { if (dialogView?.dialog === dialog) closeDialog(); });
+    dialog.addEventListener('click', event => {
+      const button = event.target.closest('[data-device-action]');
+      if (!button || button.disabled) return;
+      const action = button.dataset.deviceAction;
+      if (action === 'close') { closeDialog(); return; }
+      if (action === 'cast') { startCast(record); return; }
+      if (action === 'airplay') {
+        if (!video.currentSrc && !video.getAttribute('src')) {
+          message(record, 'Сначала запустите видео, затем снова выберите AirPlay.');
+          return;
+        }
+        try { video.webkitShowPlaybackTargetPicker(); message(record, 'Выберите устройство в меню AirPlay.'); }
+        catch { message(record, 'Не удалось открыть AirPlay. Запустите видео и попробуйте ещё раз.'); }
+        return;
+      }
+      if (action === 'remote') {
+        try {
+          const result = video.remote.prompt();
+          Promise.resolve(result).then(() => message(record, ''), error => {
+            message(record, destinationFailureMessage(error, 'remote'));
+          });
+        } catch (error) { message(record, destinationFailureMessage(error, 'remote')); }
+        return;
+      }
+      if (action === 'audio') {
+        let selection;
+        try { selection = navigator.mediaDevices.selectAudioOutput(); }
+        catch (error) { message(record, destinationFailureMessage(error, 'audio')); return; }
+        Promise.resolve(selection).then(async device => {
+          if (casting(record) || nativeConnected(record)) return;
+          await video.setSinkId(device.deviceId);
+          record.outputName = device.label || 'Выбранное аудиоустройство';
+          message(record, `Звук: ${record.outputName}`);
+          changed(record);
+        }).catch(error => {
+          message(record, destinationFailureMessage(error, 'audio'));
+        });
+        return;
+      }
+      if (action === 'default-audio') {
+        Promise.resolve().then(() => video.setSinkId('')).then(() => {
+          record.outputName = '';
+          message(record, 'Звук переключён на системное устройство.');
+          changed(record);
+        }).catch(error => message(record, destinationFailureMessage(error, 'audio')));
+        return;
+      }
+      if (['stop', 'local'].includes(action) && owner?.record === record) {
+        const target = owner;
+        closeDialog();
+        disconnected(target, { stop: true, resume: action === 'local' });
+      }
+    });
+    // Native <dialog> traps focus and Escape. The fallback keeps the same controls reachable.
+    try { dialog.showModal(); } catch { dialog.setAttribute('open', ''); }
+    updateDialog();
+    dialog.querySelector('[data-device-action="close"]').focus();
+    ensureSdk().catch(() => {});
+    updateDialog();
+  }
+
+  globalThis.BridgePlaybackDevices = Object.freeze({
+    register, open, load, reset,
+    media: video => records.has(video) && casting(records.get(video)) ? records.get(video).facade : video,
+    isCasting: video => Boolean(records.has(video) && casting(records.get(video))),
+    isLoading: video => Boolean(owner?.record.video === video && owner.pending)
+  });
+})();

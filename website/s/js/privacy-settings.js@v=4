@@ -1,0 +1,44 @@
+(() => {
+  const key = 'bridge-music-local-history-v1';
+  let choice = '';
+  try { choice = localStorage.getItem(key) || ''; } catch {}
+  window.BridgeVisitPrivacy = Object.freeze({ historyAllowed: () => choice === 'allow' });
+
+  if (document.cookie.split(';').some(cookie => cookie.trim().startsWith('__Host-bridge_music_analytics='))) {
+    fetch('/api/rolce?action=privacy_clear_analytics', {
+      method: 'POST', credentials: 'same-origin', keepalive: true
+    }).catch(() => {});
+  }
+
+  const notice = document.querySelector('[data-visit-privacy]');
+  if (!notice) return;
+  const display = () => { notice.hidden = choice === 'allow' || choice === 'deny'; };
+  const notify = () => document.dispatchEvent(new CustomEvent('bridge-visit-privacy-change', {
+    detail: { historyAllowed: choice === 'allow' }
+  }));
+
+  notice.addEventListener('click', event => {
+    const option = event.target.closest('[data-history-choice]')?.dataset.historyChoice;
+    if (option !== 'allow' && option !== 'deny') return;
+    choice = option;
+    try { localStorage.setItem(key, choice); } catch {}
+    display();
+    notify();
+  });
+
+  document.querySelectorAll('[data-visit-privacy-open]').forEach(button => {
+    button.hidden = false;
+    button.addEventListener('click', () => {
+      notice.hidden = false;
+      notice.querySelector('[data-history-choice="deny"]').focus();
+    });
+  });
+
+  window.addEventListener('storage', event => {
+    if (event.key !== key && event.key !== null) return;
+    choice = event.key === key ? event.newValue || '' : '';
+    display();
+    notify();
+  });
+  display();
+})();

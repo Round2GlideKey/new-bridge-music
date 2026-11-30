@@ -1,0 +1,22 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Allow: /api/rolce?action=share
+Allow: /api/rolce?action=sitemap
+Allow: /api/rolce?action=public_content
+Allow: /api/rolce?action=community_channels
+Allow: /api/rolce?action=community_channel
+Allow: /api/rolce?action=community_playlists
+Allow: /api/rolce?action=community_playlist
+Allow: /api/rolce?action=community_stats
+Disallow: /api/rolce?action=community_channels*scope=mine
+Disallow: /api/rolce?action=community_playlists*scope=mine
+Disallow: /*?*scope=mine
+Disallow: /index.html
+Disallow: /portal.html
+Disallow: /admin/
+Disallow: /account/
+Disallow: /login/
+Disallow: /search/
+
+Sitemap: https://bridgemusic.ru/sitemap.xml

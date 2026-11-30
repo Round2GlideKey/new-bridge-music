@@ -1,0 +1,27 @@
+(() => {
+  const staffRoute = /^#(?:admin|manager)(?:\/|\?|$)/;
+
+  function openWorkplace() {
+    if (staffRoute.test(location.hash)) {
+      location.replace('/backoffice/' + location.hash);
+    }
+  }
+
+  openWorkplace();
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    if (link?.hasAttribute('data-music-bridge-id-open') && window.BridgeViewerID?.open) {
+      event.preventDefault();
+      window.BridgeViewerID.open(link);
+      return;
+    }
+    if (!link || link.target && link.target !== '_self' || link.hasAttribute('download')) return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || !staffRoute.test(url.hash) || url.pathname.startsWith('/backoffice/')) return;
+    event.preventDefault();
+    location.assign('/backoffice/' + url.hash);
+  }, true);
+  window.addEventListener('hashchange', openWorkplace);
+  window.addEventListener('popstate', openWorkplace);
+})();

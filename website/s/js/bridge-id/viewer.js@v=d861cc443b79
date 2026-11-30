@@ -1,0 +1,807 @@
+(() => {
+  'use strict';
+  if (window.BridgeViewerID) return;
+
+  const script = document.currentScript;
+  const assets = new URL(script.dataset.assetsBase || './', script.src);
+  const base = '/bridge-auth/';
+  const loginPath = base + 'login.php';
+  const backgroundSSO = location.origin === 'https://bridgemusic.ru' && script.hasAttribute('data-background-sso');
+  const registration = 'https://id.bridgemusic.ru/register.html';
+  const profile = 'https://id.bridgemusic.ru/profile.html';
+  const coolDown = 30 * 86400;
+  const quietKey = 'bridge_id_live_dismissed_until';
+  const sessionChangeKey = 'bridge_id_session_changed';
+  const resumedPlayKey = 'bridge_id_passive_play';
+  const pendingCheckKey = 'bridge_id_pending_check';
+  const pendingCheckCookie = '__Host-bridge-id-pending-check';
+  const returnedFromCheck = clearCheckMarker();
+  let discoveryPending = !returnedFromCheck && window.top === window.self;
+  let awaitingFirstStatus = true;
+  let leavingForCheck = false;
+  let backgroundCheck = null;
+  let state = null;
+  let pending = null;
+  let lastCsrf = null;
+  let retryAt = 0;
+  let panel = null;
+  let mode = '';
+  let opener = null;
+  let panelResize = null;
+  let panelFrame = 0;
+  let changingAccount = false;
+  let quietUntilInTab = 0;
+  let accountIntent = 0;
+  let liveIntent = null;
+  let requiredLogin = null;
+  let lastURL = location.href;
+
+  function clearCheckMarker() {
+    const suffix = /[?&]__bridge_id_checked=1$/.exec(location.search);
+    if (suffix) {
+      const clean = location.pathname + location.search.slice(0, suffix.index) + location.hash;
+      try { history.replaceState(history.state, '', clean); } catch { /* The flag still prevents a loop. */ }
+    }
+    // A site's router can rewrite the URL before this script runs.
+    let attemptedAt = 0;
+    let fallback = false;
+    try {
+      attemptedAt = Number(sessionStorage.getItem(pendingCheckKey));
+      sessionStorage.removeItem(pendingCheckKey);
+    } catch { /* A first-party cookie covers unavailable tab storage. */ }
+    try {
+      fallback = document.cookie.split(';').some(entry => entry.trim() === pendingCheckCookie + '=1');
+      if (fallback) document.cookie = pendingCheckCookie + '=; Path=/; Secure; SameSite=Lax; Max-Age=0';
+    } catch { /* A checked return marker works without cookie access. */ }
+    return Boolean(suffix) || fallback || (attemptedAt > 0 && Date.now() - attemptedAt < 120000);
+  }
+
+  function canCheckCentral() {
+    if (!navigator.cookieEnabled || navigator.onLine === false || location.protocol !== 'https:' ||
+        (location.pathname + location.search + location.hash).length > 2000) return false;
+    try {
+      const cookie = '__Host-bridge-id-cookie-check';
+      document.cookie = cookie + '=1; Path=/; Secure; SameSite=Lax; Max-Age=30';
+      const allowed = document.cookie.split(';').some(item => item.trim() === cookie + '=1');
+      document.cookie = cookie + '=; Path=/; Secure; SameSite=Lax; Max-Age=0';
+      if (!allowed) return false;
+      try {
+        const startedAt = String(Date.now());
+        sessionStorage.setItem(pendingCheckKey, startedAt);
+        if (sessionStorage.getItem(pendingCheckKey) === startedAt) return true;
+      } catch { /* Fall back to the same host for this single return. */ }
+      document.cookie = pendingCheckCookie + '=1; Path=/; Secure; SameSite=Lax; Max-Age=120';
+      return document.cookie.split(';').some(entry => entry.trim() === pendingCheckCookie + '=1');
+    } catch { return false; }
+  }
+
+  function startCentralCheck(result) {
+    if (leavingForCheck) return true;
+    if (!discoveryPending) return false;
+    if (result.authenticated || result.passive_sso_available !== true) {
+      discoveryPending = false;
+      return false;
+    }
+    if (document.hidden) return false;
+    discoveryPending = false;
+    if (!canCheckCentral()) return false;
+    const address = location.pathname + location.search + location.hash;
+    if (liveIntent) {
+      try { sessionStorage.setItem(resumedPlayKey, JSON.stringify([address, Date.now()])); } catch { /* Optional playback UI. */ }
+    }
+    leavingForCheck = true;
+    location.replace(loginPath + '?' + new URLSearchParams({passive: '1', return_to: address}));
+    return true;
+  }
+
+  function backgroundRequest(body, options) {
+    return fetch(loginPath, {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: {'Content-Type': 'application/json', 'X-Bridge-ID-Background': '1'},
+      body: JSON.stringify(body), ...options,
+    });
+  }
+
+  async function checkMusicSession() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let attemptState;
+    try {
+      const start = await backgroundRequest({action: 'start'}, {signal: controller.signal});
+      if (!start.ok) return;
+      const {authorize_url} = await start.json();
+      if (!authorize_url) return;
+      const url = new URL(authorize_url);
+      const state = url.searchParams.get('state');
+      if (url.origin !== 'https://id.bridgemusic.ru' || url.pathname !== '/authorize' ||
+          url.username || url.password || url.searchParams.get('prompt') !== 'none' ||
+          !/^[A-Za-z0-9_-]{43}$/.test(state || '')) return;
+      attemptState = state;
+      // Both HTTPS hosts are same-site. An existing ID cookie can complete the normal
+      // callback. A guest's login HTML is an opaque response and is never displayed.
+      await fetch(url.href, {
+        mode: 'no-cors', credentials: 'include', redirect: 'follow', cache: 'no-store',
+        referrerPolicy: 'no-referrer', signal: controller.signal,
+      });
+    } catch {
+      // A blocked response or timeout still leaves local status as the source of truth.
+    } finally {
+      clearTimeout(timer);
+      if (attemptState) void backgroundRequest({action: 'finish', state: attemptState}, {keepalive: true}).catch(() => {});
+    }
+  }
+
+  function musicDiscovery(result) {
+    if (result.authenticated) { discoveryPending = false; return null; }
+    if (backgroundCheck) return backgroundCheck;
+    if (!discoveryPending || document.hidden) return null;
+    discoveryPending = false;
+    if (!result.passive_sso_available || !navigator.cookieEnabled || navigator.onLine === false) return null;
+    backgroundCheck = checkMusicSession().finally(() => { backgroundCheck = null; });
+    return backgroundCheck;
+  }
+
+  function resumePlayIntent() {
+    try {
+      const saved = sessionStorage.getItem(resumedPlayKey);
+      if (!saved) return;
+      sessionStorage.removeItem(resumedPlayKey);
+      const [address, at] = JSON.parse(saved);
+      if (returnedFromCheck && address === location.pathname + location.search + location.hash &&
+          Date.now() - at < 30000 && !state?.authenticated) void invite();
+    } catch { /* Storage can be unavailable. */ }
+  }
+
+  function node(tag, className, value) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (value) element.textContent = value;
+    return element;
+  }
+
+  function link(label, url, className) {
+    const anchor = node('a', className, label);
+    anchor.href = url;
+    return anchor;
+  }
+
+  function image(file, className, alt = '') {
+    const img = node('img', className);
+    img.src = new URL(file, assets).href;
+    img.alt = alt;
+    return img;
+  }
+
+  function loginURL(fresh = false) {
+    const query = new URLSearchParams({ return_to: location.pathname + location.search + location.hash });
+    if (fresh) query.set('fresh', '1');
+    return loginPath + '?' + query;
+  }
+
+  function accountURL(page) {
+    const url = new URL(page);
+    url.searchParams.set('return_to', location.href);
+    if (page === profile && state?.user?.id) url.hash = new URLSearchParams({account: state.user.id}).toString();
+    if (page === registration && state?.authenticated) url.searchParams.set('add_account', '1');
+    return url.href;
+  }
+
+  function isQuiet() {
+    if (quietUntilInTab > Date.now()) return true;
+    try {
+      const cookie = document.cookie.split(';').map(item => item.trim()).find(item => item.startsWith(quietKey + '='));
+      if (cookie && Number(cookie.slice(quietKey.length + 1)) > Date.now()) return true;
+    } catch { /* Storage can be restricted by the browser. */ }
+    try { return Number(localStorage.getItem(quietKey)) > Date.now(); } catch { return false; }
+  }
+
+  function rememberInvitation() {
+    const until = Date.now() + coolDown * 1000;
+    quietUntilInTab = until;
+    const family = location.hostname.endsWith('.bridgetv.ru') ? '; Domain=bridgetv.ru' : '';
+    try {
+      document.cookie = quietKey + '=' + until + '; Path=/; Max-Age=' + coolDown + '; SameSite=Lax' + family +
+        (location.protocol === 'https:' ? '; Secure' : '');
+    } catch { /* The per-tab fallback still applies. */ }
+    try { localStorage.setItem(quietKey, String(until)); } catch { /* Keep the current page quiet. */ }
+  }
+
+  function face(user) {
+    const circle = node('span', 'bvid-face');
+    circle.setAttribute('aria-hidden', 'true');
+    const initial = user && Array.from(user.name || '')[0];
+    if (initial) circle.textContent = initial.toLocaleUpperCase('ru');
+    else circle.append(image('icon.svg', 'bvid-icon'));
+    if (user && user.avatar_url) {
+      const url = new URL(user.avatar_url, location.origin);
+      if (url.origin === location.origin && ['https:', 'http:'].includes(url.protocol)) {
+        const avatar = node('img', 'bvid-photo');
+        avatar.alt = '';
+        avatar.addEventListener('error', () => avatar.remove(), { once: true });
+        avatar.src = url.href;
+        circle.append(avatar);
+      }
+    }
+    return circle;
+  }
+
+  function mount(element) {
+    const user = state && state.authenticated ? state.user : null;
+    const name = user && user.name || 'Мой профиль';
+    const checking = awaitingFirstStatus || leavingForCheck;
+    const marker = JSON.stringify([checking, user && user.id, user && user.avatar_url, user && name, loginURL()]);
+    if (element.dataset.bridgeIdRendered === marker) return;
+    element.dataset.bridgeIdRendered = marker;
+    if (checking) {
+      const pendingControl = node('span', 'bvid-trigger');
+      pendingControl.setAttribute('role', 'status');
+      pendingControl.setAttribute('aria-label', 'Проверяем BRIDGE ID');
+      pendingControl.append(face(null), node('span', 'bvid-trigger-label', 'BRIDGE ID'));
+      element.replaceChildren(pendingControl);
+      return;
+    }
+    const control = node('button', 'bvid-trigger');
+    control.type = 'button';
+    control.classList.toggle('bvid-signed', Boolean(user));
+    control.setAttribute('aria-haspopup', 'dialog');
+    control.setAttribute('aria-expanded', 'false');
+    control.addEventListener('click', () => openAccount(control));
+    const label = user ? 'Профиль BRIDGE ID, ' + name : 'Войти через BRIDGE ID';
+    control.setAttribute('aria-label', label);
+    control.title = label;
+    control.append(face(user), node('span', 'bvid-trigger-label', user ? name : 'Войти'));
+    element.replaceChildren(control);
+  }
+
+  function render() { document.querySelectorAll('[data-bridge-id-account]').forEach(mount); }
+
+  function invalidateStatus() {
+    const previous = pending;
+    pending = null;
+    previous?.controller.abort();
+  }
+
+  function applyStatus(result, broadcast) {
+    const previous = state;
+    state = result;
+    lastCsrf = result.authenticated ? result.csrf_token : null;
+    const identityChanged = previous?.user?.id !== result.user?.id;
+    const accountsChanged = previous?.accounts_csrf_token !== result.accounts_csrf_token ||
+      JSON.stringify(previous?.accounts) !== JSON.stringify(result.accounts);
+    if (requiredLogin && result.authenticated) {
+      const resume = requiredLogin.onAuthenticated;
+      closePanel();
+      if (resume) queueMicrotask(resume);
+    }
+    if (panel && ((result.authenticated && (mode === 'live' || mode === 'guest')) ||
+        (mode === 'profile' && (!result.authenticated || identityChanged || accountsChanged)) || (mode === 'live' && isQuiet()))) {
+      closePanel();
+    }
+    if (panel && !document.hidden) { panel.hidden = false; queuePanelPosition(); }
+    render();
+    if (previous?.authenticated !== result.authenticated || identityChanged || accountsChanged) {
+      window.dispatchEvent(new CustomEvent('bridge-id:change', { detail: { authenticated: result.authenticated } }));
+      if (broadcast && (previous || result.authenticated)) {
+        // A peer is only asked to recheck its own site cookie. This value conveys no identity.
+        try { localStorage.setItem(sessionChangeKey, crypto.randomUUID()); } catch { /* Focus also rechecks. */ }
+      }
+    }
+  }
+
+  async function readStatus(request) {
+    try {
+      const response = await fetch(base + 'status.php', {
+        credentials: 'same-origin', cache: 'no-store', signal: request.controller.signal,
+      });
+      if (pending === request && response.status === 429) {
+        const seconds = Number.parseInt(response.headers.get('Retry-After'), 10);
+        retryAt = Date.now() + (Number.isFinite(seconds) ? Math.min(Math.max(1, seconds), 86400) : 60) * 1000;
+      }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (typeof data?.authenticated === 'boolean' && (!data.authenticated ||
+          (typeof data.user?.id === 'string' && data.user.id && typeof data.csrf_token === 'string'))) return data;
+    } catch { /* Unknown status does not sign out the viewer. */ }
+    return null;
+  }
+
+  function refresh(broadcast = true) {
+    if (pending) return pending.promise;
+    if (Date.now() < retryAt) return Promise.resolve(null);
+    const request = { controller: new AbortController() };
+    pending = request;
+    request.promise = (async () => {
+      let result = await readStatus(request);
+      if (pending !== request) return pending?.promise ?? null;
+      if (result && backgroundSSO) {
+        const check = musicDiscovery(result);
+        if (check) {
+          await check;
+          if (pending !== request) return pending?.promise ?? null;
+          result = await readStatus(request);
+        }
+      } else if (result && startCentralCheck(result)) return null;
+      if (pending !== request) return pending?.promise ?? null;
+      if (result) {
+        const first = awaitingFirstStatus;
+        awaitingFirstStatus = false;
+        applyStatus(result, broadcast);
+        if (liveIntent) {
+          if (result.authenticated) cancelInvitation();
+          else {
+            liveIntent.verified = true;
+            showInvitation();
+          }
+        }
+        if (first) queueMicrotask(resumePlayIntent);
+      } else {
+        awaitingFirstStatus = false;
+        render();
+        cancelInvitation();
+        if (mode === 'live' || mode === 'guest' || mode === 'profile') closePanel();
+      }
+      return result;
+    })().finally(() => { if (pending === request) pending = null; });
+    return request.promise;
+  }
+
+  function cancelInvitation() {
+    if (liveIntent) clearTimeout(liveIntent.timer);
+    liveIntent = null;
+  }
+
+  function closePanel(restore = false, dismiss = false) {
+    if (!panel) return;
+    if (dismiss && mode === 'live') rememberInvitation();
+    const target = opener;
+    panel.remove();
+    panel = null;
+    requiredLogin = null;
+    mode = '';
+    opener = null;
+    panelResize?.disconnect();
+    panelResize = null;
+    cancelAnimationFrame(panelFrame);
+    panelFrame = 0;
+    document.removeEventListener('scroll', queuePanelPosition, true);
+    window.removeEventListener('resize', queuePanelPosition);
+    window.visualViewport?.removeEventListener('resize', queuePanelPosition);
+    window.visualViewport?.removeEventListener('scroll', queuePanelPosition);
+    if (target?.hasAttribute('aria-expanded')) {
+      target.setAttribute('aria-expanded', 'false');
+      target.removeAttribute('aria-controls');
+    }
+    if (restore) (visibleAnchor(target) || headerAnchor())?.focus({ preventScroll: true });
+  }
+
+  function visibleAnchor(element) {
+    if (!element?.isConnected || element === document.body || element === document.documentElement) return null;
+    const {width, height, top, bottom, left, right} = element.getBoundingClientRect();
+    return width && height && bottom > 0 && top < innerHeight && right > 0 && left < innerWidth ? element : null;
+  }
+
+  function headerAnchor() {
+    return [...document.querySelectorAll('[data-bridge-id-account] .bvid-trigger')].find(visibleAnchor);
+  }
+
+  function positionPanel() {
+    if (!panel || panel.hidden) return;
+    let anchor = visibleAnchor(opener) || headerAnchor();
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      if (Math.max(rect.top, innerHeight - rect.bottom) < 150) anchor = headerAnchor() || anchor;
+    }
+    if (!anchor) { closePanel(); return; }
+    if (opener !== anchor) opener = anchor;
+    const rect = anchor.getBoundingClientRect();
+    const view = window.visualViewport;
+    const left = (view?.offsetLeft || 0) + 8;
+    const top = (view?.offsetTop || 0) + 8;
+    const right = left + (view?.width || document.documentElement.clientWidth) - 16;
+    const bottom = top + (view?.height || innerHeight) - 16;
+    panel.style.maxWidth = Math.max(1, right - left) + 'px';
+    const below = bottom - rect.bottom - 8;
+    const above = rect.top - top - 8;
+    const upwards = below < Math.min(panel.scrollHeight + 2, 460) && above > below;
+    const room = Math.max(1, upwards ? above : below);
+    panel.style.maxHeight = room + 'px';
+    const x = rect.left + rect.width / 2 < (left + right) / 2 ? rect.left : rect.right - panel.offsetWidth;
+    panel.style.left = Math.max(left, Math.min(x, right - panel.offsetWidth)) + 'px';
+    const y = upwards ? rect.top - panel.offsetHeight - 8 : rect.bottom + 8;
+    panel.style.top = Math.max(top, Math.min(y, bottom - panel.offsetHeight)) + 'px';
+  }
+
+  function queuePanelPosition() {
+    if (!panel || panelFrame) return;
+    panelFrame = requestAnimationFrame(() => { panelFrame = 0; positionPanel(); });
+  }
+
+  function followAnchor() {
+    positionPanel();
+    if (!panel) return;
+    if (opener?.hasAttribute('aria-expanded')) {
+      opener.setAttribute('aria-expanded', 'true');
+      opener.setAttribute('aria-controls', panel.id);
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      panelResize = new ResizeObserver(queuePanelPosition);
+      panelResize.observe(panel);
+      if (opener) panelResize.observe(opener);
+    }
+    document.addEventListener('scroll', queuePanelPosition, true);
+    window.addEventListener('resize', queuePanelPosition);
+    window.visualViewport?.addEventListener('resize', queuePanelPosition);
+    window.visualViewport?.addEventListener('scroll', queuePanelPosition);
+  }
+
+  function addAction(container, text, action, primary) {
+    const button = node('button', primary ? 'bvid-primary' : 'bvid-secondary', text);
+    button.type = 'button';
+    button.addEventListener('click', action);
+    container.append(button);
+    return button;
+  }
+
+  function addSignout(actions, current) {
+    addAction(actions, 'Выйти из BRIDGE ID', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await logout();
+        document.querySelector('[data-bridge-id-account] .bvid-trigger')?.focus({ preventScroll: true });
+      } catch {
+        if (!current.querySelector('.bvid-error')) {
+          const error = node('p', 'bvid-error', 'Не удалось выйти. Попробуйте ещё раз.');
+          error.setAttribute('role', 'alert');
+          actions.append(error);
+        }
+        button.disabled = false;
+      }
+    });
+  }
+
+  function accountsForMenu() {
+    const list = Array.isArray(state?.accounts) ? state.accounts : [];
+    return list.length ? list : (state?.authenticated ? [state.user] : []);
+  }
+
+  async function accountAction(account, select, current) {
+    if (changingAccount) return;
+    if (select && account.id === state?.user?.id) { closePanel(true); return; }
+    const anchor = opener;
+    changingAccount = true;
+    current.setAttribute('aria-busy', 'true');
+    current.querySelectorAll('button[data-account-action]').forEach(button => { button.disabled = true; });
+    try {
+      if (!state?.accounts_csrf_token) {
+        if (select || account.id !== state?.user?.id) throw new Error();
+        await logout();
+        return;
+      }
+      const body = select ? {action: 'select', account_id: account.id} : {scope: 'device', account_id: account.id};
+      const response = await fetch(base + 'logout.php', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: {'Content-Type': 'application/json', 'X-CSRF-Token': state.accounts_csrf_token},
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok || data.ok !== true) throw new Error();
+      invalidateStatus();
+      if (typeof data.authenticated === 'boolean' && (!data.authenticated || data.user?.id && data.csrf_token)) {
+        const open = panel === current;
+        const request = open && requiredLogin;
+        applyStatus(data, true);
+        if (request && !data.authenticated) requireLiveLogin(anchor, request);
+        else if (open && !request) buildPanel(data.authenticated ? 'profile' : 'guest', visibleAnchor(anchor) || headerAnchor());
+      } else {
+        closePanel();
+        state = null;
+        lastCsrf = null;
+        awaitingFirstStatus = true;
+        render();
+        window.dispatchEvent(new CustomEvent('bridge-id:change', {detail:{authenticated:false}}));
+        await refresh();
+      }
+    } catch {
+      if (panel !== current) return;
+      let error = current.querySelector('.bvid-error');
+      if (!error) {
+        error = node('p', 'bvid-error');
+        error.setAttribute('role', 'alert');
+        current.append(error);
+      }
+      error.textContent = select ? 'Не удалось переключить аккаунт. Попробуйте ещё раз.' : 'Не удалось выйти из аккаунта. Попробуйте ещё раз.';
+    } finally {
+      changingAccount = false;
+      current.removeAttribute('aria-busy');
+      current.querySelectorAll('button[data-account-action]').forEach(button => { button.disabled = false; });
+    }
+  }
+
+  function accountRows(current, accounts) {
+    const group = node('div', 'bvid-accounts');
+    for (const account of accounts) {
+      if (!account?.id) continue;
+      const active = account.id === state?.user?.id;
+      const name = account.name || 'Аккаунт BRIDGE ID';
+      const label = accounts.filter(item => (item.name || 'Аккаунт BRIDGE ID') === name).length > 1
+        ? name + ' · ' + account.id.slice(-6) : name;
+      const row = node('div', 'bvid-account-row');
+      const choose = node('button', 'bvid-account-choice');
+      choose.type = 'button';
+      choose.dataset.accountAction = '';
+      const labels = node('span', 'bvid-account-labels');
+      labels.append(node('span', 'bvid-account-name', label));
+      if (active) {
+        choose.setAttribute('aria-current', 'true');
+        labels.append(node('span', 'bvid-account-current', 'Текущий аккаунт'));
+      }
+      choose.setAttribute('aria-label', (active ? 'Продолжить как ' : 'Переключиться на ') + label);
+      choose.append(face(active ? state.user : account), labels);
+      choose.addEventListener('click', () => accountAction(account, true, current));
+      const exit = node('button', 'bvid-account-exit');
+      exit.type = 'button';
+      exit.dataset.accountAction = '';
+      exit.title = 'Выйти из аккаунта ' + label;
+      exit.setAttribute('aria-label', exit.title);
+      exit.innerHTML = '<svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5v16h5m4-12 4 4-4 4m-5-4h10"/></svg>';
+      exit.addEventListener('click', () => accountAction(account, false, current));
+      row.append(choose, exit);
+      group.append(row);
+    }
+    return group;
+  }
+
+  function buildPanel(kind, trigger, required = null) {
+    closePanel();
+    requiredLogin = required;
+    mode = kind;
+    opener = trigger;
+    const current = node('section', 'bvid-panel');
+    panel = current;
+    current.id = 'bvid-account-panel';
+    current.setAttribute('role', 'dialog');
+    current.setAttribute('aria-labelledby', 'bvid-panel-title');
+    const bar = node('div', 'bvid-bar');
+    const mark = node('span', 'bvid-wordmark');
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', 'BRIDGE ID');
+    mark.append(image('logo-black.svg', 'bvid-logo-light'), image('logo-white.svg', 'bvid-logo-dark'));
+    const close = node('button', 'bvid-close');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Закрыть');
+    close.addEventListener('click', () => closePanel(true, true));
+    bar.append(mark, close);
+    const title = node('h2', 'bvid-title');
+    title.id = 'bvid-panel-title';
+    const actions = node('div', 'bvid-actions');
+    current.append(bar, title);
+
+    if (kind === 'loading') {
+      title.textContent = 'Аккаунты BRIDGE ID';
+      current.setAttribute('aria-busy', 'true');
+      current.append(node('p', 'bvid-copy', 'Проверяем аккаунты…'));
+    } else if (kind === 'offline') {
+      title.textContent = 'Вход временно недоступен';
+      current.append(node('p', 'bvid-copy', 'Эфир можно смотреть без входа.'));
+      const retry = addAction(actions, 'Попробовать снова', async event => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        const result = await refresh();
+        if (panel !== current) return;
+        if (result) buildPanel(result.authenticated ? 'profile' : 'guest', trigger);
+        else enableRetry(button);
+      }, true);
+      function enableRetry(button) {
+        const wait = retryAt - Date.now();
+        button.disabled = wait > 0;
+        if (wait > 0) {
+          button.textContent = 'Повторить через ' + Math.ceil(wait / 1000) + ' с';
+          setTimeout(() => { if (button.isConnected) enableRetry(button); }, Math.min(wait, 1000));
+        } else button.textContent = 'Попробовать снова';
+      }
+      enableRetry(retry);
+      if (lastCsrf) addSignout(actions, current);
+      addAction(actions, 'Закрыть', () => closePanel(true));
+    } else {
+      const signed = kind === 'profile';
+      const accounts = accountsForMenu();
+      let loginLabel = accounts.length ? 'Войти в другой аккаунт' : 'Войти в аккаунт';
+      if (kind === 'live' || required) {
+        title.textContent = 'Смотрите с BRIDGE ID';
+        loginLabel = 'Войти через BRIDGE ID';
+        current.append(node('p', 'bvid-copy', required ? 'Войдите или создайте профиль, чтобы смотреть «' + (required.channelName || 'Вербу') + '».'
+          : 'С BRIDGE ID можно сохранять любимые клипы в BRIDGE MUSIC.'));
+      } else {
+        title.textContent = accounts.length ? 'Выберите аккаунт' : 'Вход в BRIDGE ID';
+      }
+      if (accounts.length) current.append(accountRows(current, accounts));
+      if (signed) {
+        actions.append(link('Мой профиль BRIDGE ID', accountURL(profile), 'bvid-secondary'));
+        if (location.hostname === 'bridgemusic.ru') actions.append(link('Моя медиатека', '/#my', 'bvid-secondary'));
+      }
+      if (signed && state.accounts_limit && accounts.length >= state.accounts_limit) {
+        actions.append(node('p', 'bvid-copy', 'Чтобы добавить другой аккаунт или создать новый профиль, выйдите из одного из аккаунтов выше.'));
+      } else {
+        const enter = link(loginLabel, loginURL(true), 'bvid-primary');
+        const register = link('Создать новый профиль', accountURL(registration), 'bvid-secondary');
+        if (required?.onNavigate) {
+          for (const action of [enter, register]) action.addEventListener('click', event => {
+            if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) required.onNavigate();
+          });
+        }
+        actions.append(enter, register);
+      }
+      if (kind === 'live') {
+        const skip = addAction(actions, 'Смотреть без входа', () => closePanel(true, true));
+        skip.className = 'bvid-skip';
+      }
+    }
+    current.append(actions);
+    ((required && document.fullscreenElement) || document.body).append(current);
+    followAnchor();
+    if (panel && kind !== 'live') (current.querySelector('.bvid-account-choice[aria-current]') ||
+      current.querySelector('.bvid-primary'))?.focus({ preventScroll: true });
+  }
+
+  async function openAccount(trigger = document.activeElement) {
+    const request = ++accountIntent;
+    discoveryPending = false;
+    cancelInvitation();
+    if (panel && !panel.hidden && mode !== 'live') { closePanel(true); return; }
+    const entry = visibleAnchor(trigger) || headerAnchor();
+    buildPanel('loading', entry);
+    const loading = panel;
+    invalidateStatus();
+    const current = await refresh();
+    if (!loading || panel !== loading || request !== accountIntent || document.hidden) return;
+    buildPanel(current ? (current.authenticated ? 'profile' : 'guest') : 'offline', visibleAnchor(entry) || headerAnchor());
+  }
+
+  function showInvitation() {
+    if (!liveIntent?.verified) return;
+    const { address, expires, trigger } = liveIntent;
+    if (address !== location.href || (expires && Date.now() >= expires) || panel || document.hidden || isQuiet()) {
+      cancelInvitation();
+      return;
+    }
+    const modal = [...document.querySelectorAll('dialog[open][aria-modal="true"], [role="dialog"][aria-modal="true"]')]
+      .some(element => !element.hidden && element.getAttribute('aria-hidden') !== 'true' &&
+        element.getClientRects().length && getComputedStyle(element).visibility === 'visible');
+    if (!document.body || document.fullscreenElement || modal) {
+      if (!expires) liveIntent.expires = Date.now() + 5000;
+      clearTimeout(liveIntent.timer);
+      liveIntent.timer = setTimeout(showInvitation, 150);
+      return;
+    }
+    cancelInvitation();
+    buildPanel('live', trigger);
+  }
+
+  function invite(trigger = document.activeElement) {
+    syncLocation();
+    if (panel || isQuiet() || document.hidden || Date.now() < retryAt) return;
+    cancelInvitation();
+    liveIntent = { address: location.href, trigger, verified: false };
+    invalidateStatus();
+    return refresh();
+  }
+
+  // A viewer requested a channel that requires login. Optional first-watch
+  // invitations retain their own cooldown and guest action.
+  function requireLiveLogin(trigger, callbacks = {}) {
+    syncLocation();
+    cancelInvitation();
+    accountIntent++;
+    buildPanel('required-live', visibleAnchor(trigger) || headerAnchor(), callbacks);
+    const current = panel;
+    return () => { if (panel && panel === current) closePanel(); };
+  }
+
+  async function logout() {
+    discoveryPending = false;
+    if (!lastCsrf) await refresh();
+    if (!lastCsrf) throw new Error('Не удалось подтвердить сеанс BRIDGE ID.');
+    const account = state?.user?.id;
+    const targeted = Boolean(account && state.accounts_csrf_token);
+    const response = await fetch(base + 'logout.php', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': targeted ? state.accounts_csrf_token : lastCsrf },
+      body: JSON.stringify(targeted ? {scope:'device', account_id:account} : {scope:'device'})
+    });
+    if (!response.ok) throw new Error('Не удалось выйти из BRIDGE ID.');
+    invalidateStatus();
+    const updated = await response.json();
+    if (typeof updated.authenticated === 'boolean' && (!updated.authenticated || updated.user?.id && updated.csrf_token)) {
+      applyStatus(updated, true);
+    } else {
+      applyStatus({ authenticated: false, legacy_portal_allowed: false }, true);
+    }
+    cancelInvitation();
+    accountIntent++;
+    closePanel();
+    return refresh();
+  }
+
+  window.BridgeViewerID = { open: openAccount, invite, requireLiveLogin, refresh, logout, profileURL: () => accountURL(profile) };
+  document.addEventListener('click', event => {
+    const start = event.target.closest?.('[data-bridge-id-live]');
+    if (start && event.isTrusted && !start.disabled && start.getAttribute('aria-disabled') !== 'true' &&
+        event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      setTimeout(() => invite(start), 0);
+    } else if (panel && mode !== 'live' && !panel.contains(event.target) && !opener?.contains(event.target) && !event.target.closest?.('[data-bridge-id-account]')) {
+      closePanel();
+    }
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && panel && !panel.hidden && !event.defaultPrevented) {
+      const withinPanel = panel.contains(document.activeElement);
+      closePanel(withinPanel || mode !== 'live', withinPanel);
+    }
+  });
+
+  function syncLocation() {
+    if (lastURL === location.href) return;
+    lastURL = location.href;
+    accountIntent++;
+    cancelInvitation();
+    closePanel();
+    render();
+  }
+
+  function updateMounts(records) {
+    syncLocation();
+    for (const record of records) {
+      for (const item of record.addedNodes) {
+        if (item.nodeType !== 1) continue;
+        if (item.matches('[data-bridge-id-account]')) mount(item);
+        item.querySelectorAll('[data-bridge-id-account]').forEach(mount);
+      }
+    }
+  }
+  new MutationObserver(updateMounts).observe(document.documentElement, { childList: true, subtree: true });
+  function recheckSession(broadcast = true) {
+    if (panel) panel.hidden = true;
+    if (liveIntent) liveIntent.verified = false;
+    invalidateStatus();
+    if (!document.hidden) void refresh(broadcast);
+  }
+
+  window.addEventListener('pagehide', () => {
+    accountIntent++;
+    cancelInvitation();
+    closePanel();
+    invalidateStatus();
+  });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    if (leavingForCheck) {
+      // Back from an interrupted central navigation restores this document.
+      clearCheckMarker();
+      leavingForCheck = false;
+      discoveryPending = false;
+    } else if (window.top === window.self) {
+      discoveryPending = true;
+    }
+    recheckSession();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      accountIntent++;
+      cancelInvitation();
+    }
+    recheckSession();
+  });
+  window.addEventListener('focus', () => { if (!document.hidden) recheckSession(); });
+  window.addEventListener('storage', event => {
+    if (event.key === sessionChangeKey && event.newValue) recheckSession(false);
+    if (event.key === quietKey && isQuiet()) {
+      cancelInvitation();
+      if (mode === 'live') closePanel();
+    }
+  });
+  window.addEventListener('popstate', syncLocation);
+  window.addEventListener('hashchange', syncLocation);
+  render();
+  void refresh();
+})();

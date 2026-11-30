@@ -1,0 +1,241 @@
+// Shared viewer session and form requests. Service roles remain server-owned.
+(function (root) {
+  'use strict';
+  function createRolceViewerAuth(env = root) {
+    const key = 'bridge_viewer_session';
+    let generation = 0;
+    let refreshing = null;
+    let profile = null;
+    let profileIdentity = '';
+    let locallySignedOut = false;
+    const controllers = new Set();
+    const identity = session => session ? `${session.user?.id || ''}:${session.session_key || 'legacy'}` : '';
+    const capability = session => JSON.stringify([session?.staff?.token || '', session?.staff?.account?.id || '', session?.staff?.account?.role || '', session?.staff?.account?.status || '']);
+    const read = () => {
+      if (locallySignedOut) return null;
+      try {
+        const session = JSON.parse(env.localStorage.getItem(key) || 'null');
+        return session?.access_token && (session.session_mode === 'cookie' || session.refresh_token) && session?.user?.id ? session : null;
+      } catch { return null; }
+    };
+    let lastIdentity = identity(read());
+    let lastCapability = capability(read());
+    function notify(reason) {
+      const current = read();
+      const nextIdentity = identity(current), nextCapability = capability(current);
+      if (nextIdentity === lastIdentity && nextCapability === lastCapability && !['logout', 'mode'].includes(reason)) return;
+      generation += 1;
+      lastIdentity = nextIdentity;
+      lastCapability = nextCapability;
+      profile = null;
+      profileIdentity = '';
+      for (const controller of controllers) controller.abort();
+      env.dispatchEvent?.(new env.CustomEvent('rolce:viewer-session-change', { detail: { reason, generation, accountId: read()?.user?.id || '' } }));
+    }
+    function viewerSnapshot() { return { generation, identity: identity(read()), capability: capability(read()), accountId: read()?.user?.id || '' }; }
+    function viewerIsCurrent(snapshot) { return Boolean(snapshot && snapshot.generation === generation && snapshot.identity === identity(read()) && snapshot.capability === capability(read())); }
+    function write(session) { env.localStorage.setItem(key, JSON.stringify(session)); locallySignedOut = false; }
+    function clear(expected) {
+      if (expected && (identity(read()) !== identity(expected) || read()?.access_token !== expected.access_token)) return;
+      locallySignedOut = true;
+      try { env.localStorage.removeItem(key); } catch {}
+      notify('logout');
+    }
+    async function request(url, options = {}, timeoutMs = 15000) {
+      const controller = new env.AbortController();
+      controllers.add(controller);
+      const timer = env.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await env.fetch(url, { ...options, credentials: 'same-origin', signal: controller.signal, cache: 'no-store' });
+        const body = await response.text();
+        return new env.Response([204, 205, 304].includes(response.status) ? null : body, { status: response.status, statusText: response.statusText, headers: response.headers });
+      }
+      catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        throw new Error('Сеть недоступна. Проверьте подключение и попробуйте ещё раз.');
+      }
+      finally { env.clearTimeout(timer); controllers.delete(controller); }
+    }
+    // IndexedDB readwrite transactions serialize the lease claim across tabs.
+    // A check/set pair in localStorage would not provide that guarantee.
+    async function database() {
+      if (!env.indexedDB) throw new Error('Браузер не разрешил синхронизировать вход. Разрешите хранение данных для BRIDGE MUSIC и повторите вход.');
+      return new Promise((resolve, reject) => {
+        const open = env.indexedDB.open('rolce-auth-coordination', 1);
+        open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains('locks')) open.result.createObjectStore('locks'); };
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+        open.onblocked = () => reject(new Error('Session coordination blocked'));
+      });
+    }
+    async function lease(db, owner, release = false, allowExpired = false) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('locks', 'readwrite');
+        const store = tx.objectStore('locks');
+        let acquired = 0;
+        const get = store.get('viewer-refresh');
+        get.onsuccess = () => {
+          const held = get.result;
+          if (release) { if (held?.owner === owner) store.delete('viewer-refresh'); }
+          else if (held && held.expires <= Date.now() && !allowExpired) acquired = -1;
+          else if (!held || held.expires <= Date.now()) {
+            store.put({ owner, expires: Date.now() + 30000 }, 'viewer-refresh');
+            acquired = 1;
+          }
+        };
+        tx.oncomplete = () => resolve(acquired);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Session coordination aborted'));
+      });
+    }
+    async function withRefreshLock(operation, allowExpired = false) {
+      if (env.navigator?.locks?.request) return env.navigator.locks.request('rolce-viewer-refresh', operation);
+      const db = await database();
+      const owner = env.crypto.randomUUID();
+      const deadline = Date.now() + 35000;
+      try {
+        for (;;) {
+          const acquired = await lease(db, owner, false, allowExpired);
+          if (acquired < 0) throw new Error('Session coordination orphaned');
+          if (acquired > 0) break;
+          if (Date.now() >= deadline) throw new Error('Не удалось синхронизировать вход между вкладками. Закройте другие вкладки BRIDGE MUSIC и повторите вход.');
+          await new Promise(resolve => env.setTimeout(resolve, 100));
+        }
+        try { return await operation(); }
+        finally { await lease(db, owner, true); }
+      } finally { db.close(); }
+    }
+    async function refreshSession() {
+      const initial = read();
+      const initialSnapshot = viewerSnapshot();
+      try {
+        return await withRefreshLock(async () => {
+          // Another tab may have already rotated while this tab awaited the lock.
+          const session = read();
+          if (!session) return null;
+          if (session.expires_at - Date.now() > 30000) return session;
+          const snapshot = viewerSnapshot();
+          let response;
+          try { response = await request('/api/auth/v1/token/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...(session.session_mode === 'cookie' ? {} : { refresh_token: session.refresh_token }), session_mode: 'cookie' }) }); }
+          catch { return null; }
+          if (!viewerIsCurrent(snapshot) || read()?.access_token !== session.access_token) return null;
+          if (!response.ok) { if ([401, 403].includes(response.status)) clear(session); return null; }
+          let data;
+          try { data = await response.json(); } catch { return null; }
+          if (!viewerIsCurrent(snapshot) || read()?.access_token !== session.access_token) return null;
+          if (!data.access_token || data.session_mode !== 'cookie' || data.user?.id !== session.user.id) return null;
+          // A family is bound at password login. Refresh cannot attach another
+          // staff account or elevate an existing viewer-only family.
+          if (data.staff && (!session.staff?.token || data.staff.account?.id !== session.staff.account?.id)) return null;
+          const next = { session_key: session.session_key, access_token: data.access_token, session_mode: 'cookie', expires_at: Date.now() + Number(data.expires_in || 900) * 1000, user: data.user, ...(data.staff ? { staff: { ...data.staff, token: data.staff.token || session.staff?.token || '' } } : {}) };
+          write(next);
+          notify('capability');
+          return next;
+        });
+      } catch { if (viewerIsCurrent(initialSnapshot)) clear(initial); return null; } // An orphaned lease requires fresh login, never a potentially reused token.
+    }
+    async function viewerAccessToken() {
+      const session = read();
+      if (!session) return null;
+      if (session.expires_at - Date.now() > 30000) return session.access_token;
+      if (!refreshing) refreshing = refreshSession().finally(() => { refreshing = null; });
+      return (await refreshing)?.access_token || null;
+    }
+    async function viewerLogout(expected = read()) {
+      const session = expected;
+      if (session) clear(session);
+      else if (!read()) clear();
+      if (!session) return;
+      try { await withRefreshLock(() => request('/api/auth/v1/token/revoke', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify(session.session_mode === 'cookie' ? {} : { refresh_token: session.refresh_token }) }), true); }
+      catch { /* The local identity remains signed out even if offline. */ }
+    }
+    function safeReturnTo(raw) {
+      if (typeof raw !== 'string' || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\') || /[\u0000-\u001f\u007f]/.test(raw)) return '/';
+      try { const url = new URL(raw, env.location.origin); return url.origin === env.location.origin ? url.pathname + url.search + url.hash : '/'; }
+      catch { return '/'; }
+    }
+    function storeSession(bundle) {
+      if (!bundle?.access_token || bundle.session_mode !== 'cookie' || !bundle?.user?.id) throw new Error('Не удалось получить сессию. Повторите вход.');
+      try {
+        write({ access_token: bundle.access_token, session_mode: 'cookie', expires_at: Date.now() + Number(bundle.expires_in || 900) * 1000, user: bundle.user, ...(bundle.staff ? { staff: bundle.staff } : {}), session_key: env.crypto.randomUUID() });
+        try { env.sessionStorage.setItem('rolce-account-mode:' + bundle.user.id, 'viewer'); } catch {}
+      }
+      catch { clear(); throw new Error('Браузер не разрешил сохранить вход. Разрешите хранение данных для BRIDGE MUSIC и повторите вход.'); }
+      notify('login');
+    }
+    async function login(credentials) {
+      return withRefreshLock(async () => {
+        const snapshot = viewerSnapshot();
+        const response = await request('/api/auth/v1/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ phone: credentials.phone, password: credentials.password, session_mode: 'cookie' }) });
+        if (response.ok) {
+          let data;
+          try { data = await response.clone().json(); } catch { throw new Error('Не удалось получить ответ сервера. Повторите вход.'); }
+          if (!viewerIsCurrent(snapshot)) {
+            if (data.access_token) {
+              try { await request('/api/auth/v1/token/revoke', { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${data.access_token}` }, body: '{}' }); } catch {}
+            }
+            throw new Error('Вход отменён: аккаунт изменился.');
+          }
+          storeSession(data);
+        }
+        return response;
+      }, true);
+    }
+    function accountMode() {
+      const session = read();
+      const staff = session?.staff?.account;
+      if (!session?.staff?.token || !staff || (staff.status && staff.status !== 'active') || !['pending','rightsholder','rights_manager','admin','observer'].includes(staff.role)) return 'viewer';
+      try { return env.sessionStorage.getItem('rolce-account-mode:' + session.user.id) === 'staff' ? 'staff' : 'viewer'; }
+      catch { return 'viewer'; }
+    }
+    function setAccountMode(mode) {
+      const session = read();
+      if (!session || !['viewer', 'staff'].includes(mode)) return false;
+      if (mode === 'staff' && (!session.staff?.token || (session.staff.account?.status && session.staff.account.status !== 'active') || !['pending','rightsholder','rights_manager','admin','observer'].includes(session.staff?.account?.role))) return false;
+      try { env.sessionStorage.setItem('rolce-account-mode:' + session.user.id, mode); }
+      catch { return false; }
+      notify('mode');
+      env.dispatchEvent?.(new env.CustomEvent('rolce:account-mode-change', { detail: { mode } }));
+      return true;
+    }
+    // Portal calls this only after authenticated bootstrap has confirmed the
+    // account attached to the current proof. It updates display state; PHP still
+    // owns every permission and rejects forged client roles.
+    function confirmStaffAccount(account, snapshot) {
+      const session = read();
+      if (!viewerIsCurrent(snapshot) || !session?.staff?.token || !account?.id || account.id !== session.staff.account?.id) return false;
+      write({ ...session, staff: { ...session.staff, account } });
+      notify('capability');
+      return true;
+    }
+    function goToViewerAuth(page = 'login') {
+      const name = ['login', 'register', 'reset-password'].includes(page) ? page : 'login';
+      const path = safeReturnTo(env.location.pathname + env.location.search + env.location.hash);
+      env.location.href = `/${name}.html?return_to=${encodeURIComponent(path)}`;
+    }
+    async function profileRequest(method = 'GET', body) {
+      const snapshot = viewerSnapshot();
+      const token = await viewerAccessToken();
+      if (!token || !viewerIsCurrent(snapshot)) throw new Error('Войдите в аккаунт заново.');
+      const response = await request('/api/profile/v1/profile', { method, headers: { Authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      const data = await response.json();
+      if (!viewerIsCurrent(snapshot)) throw new Error('Аккаунт изменился. Повторите действие.');
+      if (!response.ok) throw new Error(data.message || 'Не удалось сохранить профиль. Повторите позже.');
+      if (data.user_id !== snapshot.accountId) throw new Error('Не удалось проверить профиль.');
+      profile = data;
+      profileIdentity = snapshot.identity;
+      env.dispatchEvent?.(new env.CustomEvent('rolce:viewer-profile-change', { detail: { accountId: snapshot.accountId } }));
+      return data;
+    }
+    function viewerProfile() { return profileIdentity === identity(read()) ? profile : null; }
+    env.addEventListener?.('storage', event => {
+      if (event.key === key || event.key === null) {
+        locallySignedOut = event.newValue === null;
+        notify('remote');
+      }
+    });
+    return Object.freeze({ viewerSession: read, viewerAccessToken, viewerLogout, viewerSnapshot, viewerIsCurrent, viewerProfile, accountMode, setAccountMode, confirmStaffAccount, loadProfile: () => profileRequest(), saveProfile: body => profileRequest('PATCH', body), login, storeSession, safeReturnTo, goToViewerAuth, request });
+  }
+  if (typeof module !== 'undefined' && module.exports) module.exports = { createRolceViewerAuth };
+  else { root.RolceViewerAuth = createRolceViewerAuth(root); }
+})(globalThis);

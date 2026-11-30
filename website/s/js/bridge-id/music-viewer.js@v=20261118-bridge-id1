@@ -1,0 +1,221 @@
+(() => {
+  'use strict';
+
+  const widget = window.BridgeViewerID;
+  const legacy = window.RolceViewerAuth;
+  const transportMarker = 'bridge-id-viewer-v1';
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+  const supportedRoute = /^\/api\/(?:profile\/v1\/(favorites|recents)|likes\/v1\/(likes))(?:\/([^/]+)\/([^/]+))?$/;
+  let session = null;
+  let csrf = '';
+  let generation = 0;
+
+  function legacyPortalRoute() {
+    return /^#(?:partner(?:[/?]|$)|register\/rightsholder(?:[/?]|$))/.test(location.hash);
+  }
+
+  function legacyPortalSession() {
+    if (!legacyPortalRoute()) return null;
+    const legacySession = legacy?.viewerSession();
+    const staff = legacySession?.staff;
+    return staff?.token && ['rightsholder', 'pending'].includes(staff.account?.role) ? legacySession : null;
+  }
+
+  window.BridgeMusicLegacyPortalAuth = Object.freeze({
+    viewerSession: legacyPortalSession,
+    viewerSnapshot: () => legacy?.viewerSnapshot(),
+    confirmStaffAccount: (account, snapshot) => legacy?.confirmStaffAccount(account, snapshot) || false,
+    viewerLogout: expected => legacyPortalSession()?.session_key === expected?.session_key
+      ? legacy?.viewerLogout(expected) : Promise.resolve(),
+  });
+
+  function viewerSnapshot() {
+    return {
+      generation,
+      accountId: session?.user.id || '',
+      identity: session ? 'bridge-id:' + session.user.id + ':' + generation : '',
+    };
+  }
+
+  function viewerIsCurrent(snapshot) {
+    return snapshot?.generation === generation && snapshot.identity === viewerSnapshot().identity;
+  }
+
+  function updateSession(status) {
+    const user = status?.user;
+    const authenticated = status?.authenticated === true && uuid.test(user?.id || '') && typeof status.csrf_token === 'string';
+    const nextCsrf = authenticated ? status.csrf_token : '';
+    const nextId = authenticated ? user.id : '';
+    const changed = nextCsrf !== csrf || nextId !== (session?.user.id || '');
+    const previousName = session?.user.display_name || '';
+    const previousAvatar = session?.user.avatar_url || '';
+    if (changed) generation += 1;
+    csrf = nextCsrf;
+    session = authenticated ? Object.freeze({
+      session_key: 'bridge-id-' + generation,
+      access_token: transportMarker,
+      user: Object.freeze({
+        id: user.id,
+        nickname: user.name || '',
+        display_name: user.name || '',
+        avatar_url: user.avatar_url || '',
+        role: 'viewer',
+      }),
+    }) : null;
+    if (changed) {
+      window.dispatchEvent(new CustomEvent('rolce:viewer-session-change', { detail: { reason: 'bridge-id' } }));
+    } else if (session && (previousName !== session.user.display_name || previousAvatar !== session.user.avatar_url)) {
+      window.dispatchEvent(new Event('rolce:viewer-profile-change'));
+    }
+  }
+
+  async function refresh() {
+    try {
+      updateSession(await widget?.refresh());
+    } catch {
+      updateSession(null);
+    }
+    return session;
+  }
+
+  function viewerProfile() {
+    return session ? {
+      user_id: session.user.id,
+      display_name: session.user.display_name,
+      avatar_url: session.user.avatar_url,
+      settings: {},
+    } : null;
+  }
+
+  function siteUrl(input) {
+    const url = new URL(input, location.href);
+    if (url.origin !== location.origin) throw new Error('Неизвестный адрес запроса.');
+    return url;
+  }
+
+  function musicDataRoute(url) {
+    const match = supportedRoute.exec(url.pathname);
+    if (!match) return null;
+    const collection = match[1] || match[2];
+    const target = new URL('/bridge-auth/music-data.php', location.origin);
+    target.searchParams.set('collection', collection);
+    for (const key of ['items', 'limit']) {
+      if (url.searchParams.has(key)) target.searchParams.set(key, url.searchParams.get(key));
+    }
+    if (match[3]) {
+      target.searchParams.set('item_type', decodeURIComponent(match[3]));
+      target.searchParams.set('item_id', decodeURIComponent(match[4]));
+    }
+    return { collection, target };
+  }
+
+  async function legacyLikes(url, items, signal) {
+    const endpoint = new URL('/api/likes/v1/likes', url.origin);
+    endpoint.searchParams.set('items', items);
+    try {
+      const response = await fetch(endpoint, { signal, credentials: 'omit', cache: 'no-store' });
+      if (!response.ok) return new Map();
+      const data = await response.json();
+      return new Map((data.items || []).map(row => [row.item_type + ':' + row.item_id, Number(row.count) || 0]));
+    } catch {
+      return new Map();
+    }
+  }
+
+  async function addLegacyLikeCounts(response, endpoint, method, target, signal, authenticated) {
+    const ids = method === 'GET' ? target.searchParams.get('items') : [
+      target.searchParams.get('item_type'), target.searchParams.get('item_id'),
+    ].join(':');
+    if (!ids || (!response.ok && (authenticated || method !== 'GET'))) return response;
+    const oldCounts = await legacyLikes(endpoint, ids, signal);
+    const attachCount = row => ({
+      ...row,
+      count: (Number(row.count) || 0) + (oldCounts.get(row.item_type + ':' + row.item_id) || 0),
+    });
+    let data;
+    if (response.ok) {
+      data = await response.json();
+    } else {
+      // Public counts still work when the separate BRIDGE ID store is offline.
+      data = { items: [...oldCounts.keys()].map(key => {
+        const match = key.indexOf(':');
+        return { item_type: key.slice(0, match), item_id: key.slice(match + 1), count: 0, liked: false };
+      }) };
+    }
+    return new Response(JSON.stringify(method === 'GET'
+      ? { items: (data.items || []).map(attachCount) }
+      : attachCount(data)), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    });
+  }
+
+  async function request(input, options = {}) {
+    const endpoint = siteUrl(input);
+    const method = String(options.method || 'GET').toUpperCase();
+    const headers = new Headers(options.headers || {});
+    const mapped = musicDataRoute(endpoint);
+    const dataRoute = mapped !== null;
+    const action = endpoint.searchParams.get('action') || '';
+    const communityRoute = endpoint.pathname === '/api/rolce'
+      && (/^community_[a-z_]+$/.test(action) || ['image_save', 'image_remove'].includes(action));
+    const authenticated = headers.get('Authorization') === 'Bearer ' + transportMarker;
+    if (!(dataRoute || communityRoute)) throw new Error('Неизвестное действие.');
+    if (authenticated) {
+      // A public marker is never a bearer credential. The site cookie and
+      // CSRF token are checked separately by the server.
+      headers.delete('Authorization');
+      if (communityRoute) headers.set('X-Bridge-Viewer', '1');
+      if (method !== 'GET' && method !== 'HEAD') headers.set('X-CSRF-Token', csrf);
+    } else if (dataRoute) {
+      headers.delete('Authorization');
+      if (method !== 'GET') throw new Error('Войдите с BRIDGE ID.');
+    }
+    const response = await fetch(mapped?.target || endpoint, {
+      ...options,
+      method,
+      headers,
+      credentials: options.credentials || 'same-origin',
+      cache: 'no-store',
+    });
+    if (response.status === 401 && authenticated) void refresh();
+    if (mapped?.collection === 'likes') {
+      return addLegacyLikeCounts(response, endpoint, method, mapped.target, options.signal, authenticated);
+    }
+    return response;
+  }
+
+  async function viewerLogout(expected = session) {
+    if (!expected || expected.session_key !== session?.session_key) return;
+    await widget?.logout();
+    await refresh();
+  }
+
+  function goToViewerAuth() {
+    if (widget?.open) {
+      widget.open();
+      return;
+    }
+    const returnTo = location.pathname + location.search + location.hash;
+    location.assign('/bridge-auth/login.php?return_to=' + encodeURIComponent(returnTo));
+  }
+
+  window.RolceViewerAuth = Object.freeze({
+    viewerSession: () => session,
+    viewerAccessToken: async () => session ? transportMarker : '',
+    viewerSnapshot,
+    viewerIsCurrent,
+    viewerProfile,
+    accountMode: () => legacyPortalSession() ? 'staff' : 'viewer',
+    setAccountMode: () => false,
+    confirmStaffAccount: () => false,
+    loadProfile: async () => viewerProfile(),
+    saveProfile: async () => { throw new Error('Измените имя в профиле BRIDGE ID.'); },
+    goToViewerAuth,
+    viewerLogout,
+    request,
+  });
+
+  window.addEventListener('bridge-id:change', () => { void refresh(); });
+  queueMicrotask(() => { void refresh(); });
+})();

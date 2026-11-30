@@ -1,0 +1,127 @@
+(() => {
+  'use strict';
+
+  // Claim only a deliberate downward touch gesture at the document's top edge.
+  // Controls, nested scrollers and the Shorts/video gestures keep their own input.
+  const root = document.documentElement;
+  if (!(navigator.maxTouchPoints > 0 || 'ontouchstart' in window) || root.classList.contains('pull-refresh-enabled')) return;
+  const THRESHOLD = 140;
+  const EXCLUDED = 'a, button, input, textarea, select, label, form, summary, video, audio, iframe, [contenteditable]:not([contenteditable="false"]), [role="slider"], [role="button"], .player-panel, .player-visual, .custom-controls, .shorts-feed, .shorts-page, [data-no-pull-refresh]';
+  let gesture = null;
+  let indicator = null;
+  let label = null;
+  let refreshing = false;
+  let refreshTimer = 0;
+  let resetTimer = 0;
+
+  function atTop() {
+    return Math.max(window.scrollY || 0, document.scrollingElement?.scrollTop || 0) <= 1;
+  }
+
+  function canRefresh() {
+    if (document.hidden || !atTop() || (window.visualViewport?.scale || 1) > 1.01) return false;
+    if (document.fullscreenElement || document.webkitFullscreenElement
+      || root.classList.contains('splash-active')
+      || document.body.matches('.shorts-open, .shorts-expanded, .player-expanded')) return false;
+    if (document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])')) return false;
+    if (document.activeElement?.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return false;
+    return typeof window.BridgePortal?.canRefreshPage !== 'function' || window.BridgePortal.canRefreshPage();
+  }
+
+  function eligibleTarget(target) {
+    if (!(target instanceof Element) || target.closest(EXCLUDED)) return false;
+    for (let node = target; node && node !== document.body && node !== root; node = node.parentElement) {
+      const style = window.getComputedStyle(node);
+      if ((/(auto|scroll|overlay)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 1)
+        || (/(auto|scroll|overlay)/.test(style.overflowX) && node.scrollWidth > node.clientWidth + 1)) return false;
+    }
+    return true;
+  }
+
+  function showProgress(distance, state) {
+    if (!indicator) {
+      indicator = document.createElement('div');
+      indicator.className = 'pull-refresh-indicator';
+      indicator.setAttribute('role', 'status');
+      indicator.setAttribute('aria-live', 'polite');
+      indicator.setAttribute('aria-atomic', 'true');
+      const spinner = document.createElement('span');
+      spinner.className = 'pull-refresh-indicator__spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      label = document.createElement('span');
+      indicator.append(spinner, label);
+      document.body.append(indicator);
+    }
+    indicator.hidden = false;
+    indicator.dataset.state = state;
+    indicator.style.setProperty('--pull-offset', `${Math.min(72, Math.max(0, distance * 0.42))}px`);
+    const text = state === 'refreshing' ? 'Обновляем…' : state === 'ready' ? 'Отпустите, чтобы обновить' : 'Потяните вниз';
+    if (label.textContent !== text) label.textContent = text;
+  }
+
+  function reset() {
+    gesture = null;
+    refreshing = false;
+    window.clearTimeout(refreshTimer);
+    window.clearTimeout(resetTimer);
+    refreshTimer = resetTimer = 0;
+    if (indicator) {
+      indicator.hidden = true;
+      label.textContent = '';
+      delete indicator.dataset.state;
+    }
+  }
+
+  function start(event) {
+    if (refreshing) return;
+    reset();
+    if (event.defaultPrevented || event.touches.length !== 1 || !canRefresh() || !eligibleTarget(event.target)) return;
+    const touch = event.touches[0];
+    gesture = { id: touch.identifier, x: touch.clientX, y: touch.clientY, distance: 0, claimed: false, href: location.href };
+  }
+
+  function move(event) {
+    if (!gesture || refreshing) return;
+    const touch = event.touches[0];
+    if (event.defaultPrevented || event.touches.length !== 1 || touch.identifier !== gesture.id
+      || !canRefresh() || location.href !== gesture.href) { reset(); return; }
+    const dy = touch.clientY - gesture.y;
+    const dx = Math.abs(touch.clientX - gesture.x);
+    if (dy < -5 || (dx > 10 && dx > Math.max(dy, 1) * 0.65)) { reset(); return; }
+    if (!gesture.claimed && dy < 10) return;
+    // Once the browser owns a non-cancelable scroll, never turn it into a reload.
+    if (!event.cancelable) { reset(); return; }
+    event.preventDefault();
+    gesture.claimed = true;
+    gesture.distance = Math.max(0, dy);
+    showProgress(gesture.distance, gesture.distance >= THRESHOLD ? 'ready' : 'pulling');
+  }
+
+  function end(event) {
+    if (!gesture || refreshing) return;
+    const pull = gesture;
+    const touch = Array.from(event.changedTouches || []).find(item => item.identifier === pull.id);
+    const distance = touch ? touch.clientY - pull.y : pull.distance;
+    if (event.touches.length || !pull.claimed || distance < THRESHOLD || !canRefresh() || location.href !== pull.href) { reset(); return; }
+    gesture = null;
+    refreshing = true;
+    showProgress(THRESHOLD, 'refreshing');
+    // Let the indicator paint, then recheck in case an editor/upload started.
+    refreshTimer = window.setTimeout(() => {
+      refreshTimer = 0;
+      if (!canRefresh() || location.href !== pull.href) { reset(); return; }
+      resetTimer = window.setTimeout(reset, 8000);
+      location.reload();
+    }, 120);
+  }
+
+  root.classList.add('pull-refresh-enabled');
+  document.addEventListener('touchstart', start, { passive: true });
+  document.addEventListener('touchmove', move, { passive: false });
+  document.addEventListener('touchend', end, { passive: true });
+  document.addEventListener('touchcancel', reset, { passive: true });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) reset(); });
+  window.addEventListener('hashchange', reset);
+  window.addEventListener('pagehide', reset);
+  window.addEventListener('pageshow', reset);
+})();

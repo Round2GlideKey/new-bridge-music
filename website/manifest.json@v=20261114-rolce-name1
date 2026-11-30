@@ -1,0 +1,71 @@
+{
+  "id": "/",
+  "name": "BRIDGE MUSIC",
+  "short_name": "BRIDGE MUSIC",
+  "description": "Музыкальные телеканалы BRIDGE MEDIA, видео и ROLCE.",
+  "lang": "ru",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0b0d",
+  "theme_color": "#FF9700",
+  "categories": [
+    "entertainment",
+    "video"
+  ],
+  "icons": [
+    {
+      "src": "/s/img/app/bridge-music-rays-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/s/img/app/bridge-music-rays-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/s/img/app/bridge-music-rays-1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Прямой эфир",
+      "short_name": "Эфир",
+      "url": "/live",
+      "icons": [
+        {
+          "src": "/s/img/app/bridge-music-rays-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Видео",
+      "url": "/clips",
+      "icons": [
+        {
+          "src": "/s/img/app/bridge-music-rays-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "ROLCE",
+      "short_name": "ROLCE",
+      "url": "/rolce",
+      "icons": [
+        {
+          "src": "/s/img/app/bridge-music-rays-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    }
+  ]
+}
